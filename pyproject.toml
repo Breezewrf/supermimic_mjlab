@@ -11,7 +11,7 @@ requires-python = ">=3.11,<3.14"
 dynamic = ["version", "dependencies"]
 
 [project.optional-dependencies]
-logging = ["rich", "wandb"]
+logging = ["rich", "wandb", "tensorboard"]
 
 [tool.setuptools.packages.find]
 include = ["src", "src.*"]
