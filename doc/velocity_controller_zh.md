@@ -108,6 +108,68 @@ Jacobian，使梯度能通过 decoder、预测动力学、奖励和末端价值�
 [velocity imagination](../src/tasks/supermimic/rl/velocity_imagination.py) 和
 [共享 decoder 接口](../src/tasks/supermimic/models/velocity_policy.py)。
 
+### 可选 motion prior 姿态奖励
+
+`--motion-prior-checkpoint PATH` 启用已训练 MLP 的短期姿态目标；不传时保持原速度任务。
+`--motion-prior-weight` 默认读取 `VelocityConfig.motion_prior_weight=0.1`，必须非负。
+第一版只使用全身关节姿态，不使用接触概率和触地时间，不改变 Actor 输入或 decoder。
+
+MLP 输入最近 10 帧物理状态和当前期望 command。状态特征与独立 prior 训练一致：
+`q, qdot, heading_v, body_omega, body_gravity, root_height`，高度相对当前环境地面。
+当前仅支持 50 Hz、10 帧历史、0.1 秒预测间隔，并严格核对 checkpoint 的关节顺序。
+29DoF prior 不能直接用于 23DoF。当前环境以地面高度 0 的局部状态构造输入。
+
+Reset 后先积累 10 帧真实状态，不用复制的初始帧启用 prior。每次固定预测的前六组姿态，
+分别约束未来 0.1～0.6 秒；第 5、10、…、30 个控制步完成后计算：
+
+```text
+prior_reward = -weight * 0.1 * mean_j Huber((q_j - target_j) / max(prior_std_j, 0.05))
+```
+
+Huber 转折点为 1，`prior_std_j` 来自 prior checkpoint，单位 rad。这里的 `0.1` 是目标
+采样间隔（秒），此项不再乘 `dt=0.02`；其他步奖励为零。30 步后生成下一段目标。
+预测目标与模型参数固定，梯度由姿态误差经过 world model、decoder 回到 velocity encoder。
+
+指令重采样时取消旧目标，暂停 9 个控制步再生成新目标。对于连续变化的参考 command，
+若相对目标生成指令、按 prior 的 command_scale 归一化后任一轴变化超过 0.1，也采用同样处理。
+暂停用于避开部分切换状态，不能保证已覆盖急停或反向等训练分布外状态。
+
+真实仿真与 imagination 使用同一个调度和奖励组件。Prior 奖励进入累计回报、GAE/λ-return
+和 bootstrap 对应的价值函数。启用后 critic 除原特征外，还读取完整 prior 状态历史、六组
+目标、目标生成指令、执行进度、有效标记、冷却计数和 command 调度状态；29DoF 输入从
+136 扩为 1001 维。Actor 仍仅使用原本体观测历史与 command。
+
+Replay 只增加目标进度、生成指令等少量元数据；采样时从原物理状态恢复目标生成历史，
+用冻结 MLP 重建目标。生成历史已被环形缓存覆盖的起点不参与采样；启用时 capacity 至少 40。
+完整 `last.pt` 内嵌 prior 权重、配置和来源 SHA256，续训不需要原 prior 文件。续训沿用现有
+行为：重置采集环境并重新积累历史，保留 replay、优化器和模型状态。旧训练 checkpoint 可用于
+初始化 motion Actor/world model；不能直接作为新增 prior critic 的完整续训状态。
+独立 `velocity_policy_*.pt` 不包含 prior 网络，播放与部署不需要额外速度或高度输入。
+
+例如使用相同 launcher 设置运行 baseline 与 prior 对照（仅更改输出目录和 prior 参数）：
+
+```bash
+bash scripts/velocity/train_velocity_comparison.sh motionbrick180 online cuda:0 \
+  outputs/velocity/g1-29dof/motionbrick180_baseline --iterations 100000
+
+bash scripts/velocity/train_velocity_comparison.sh motionbrick180 online cuda:0 \
+  outputs/velocity/g1-29dof/motionbrick180_prior_pose --iterations 100000 \
+  --motion-prior-checkpoint outputs/motion_prior/train_100k/best.pt \
+  --motion-prior-weight 0.1
+
+.venv/bin/python scripts/train_velocity.py --device cuda:0 \
+  --manifest src/assets/motions/g1/MotionBrick_180/npz/manifest.json \
+  --resume outputs/velocity/g1-29dof/motionbrick180_prior_pose/last.pt \
+  --iterations 100000 --tensorboard
+```
+
+TensorBoard/W&B 分开记录真实 `reward/velocity/prior_reward_per_second`、
+`reward/velocity/base_per_second` 和 `error/velocity/prior_pose_mae_rad`，以及 imagination 的
+`diagnostic/velocity/imagined_prior_*`。有效比例、目标到期比例与刷新次数用于判断奖励是否实际生效。
+`performance/velocity/prior_host_dispatch_seconds_cumulative` 记录进程内累计主机调用耗时，
+包含目标重建；CUDA 下不包含完整异步设备执行时间，不应解释为 GPU 推理延迟。
+比较策略时仍使用速度误差、跌倒率、脚底滑移和指令切换响应；prior 预测误差不代表控制性能。
+
 ### Motion critic 与 velocity critic
 
 两个 critic 分别估计各自任务下的未来折扣回报：motion critic 判断当前状态能否继续跟好

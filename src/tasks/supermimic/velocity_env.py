@@ -106,6 +106,20 @@ class VelocityEnv(SuperMimicEnv):
       )
     return result
 
+  def attach_motion_prior(self, prior):
+    self.motion_prior = prior
+    self.prior_runtime = prior.empty(self.read_state()[self.velocity_ids])
+
+  def prepare_motion_prior(self):
+    if getattr(self, "motion_prior", None) is None:
+      return None
+    refreshed = self.motion_prior.prepare(
+      self.prior_runtime,
+      self.command_state["command"],
+      self.command_state["command_remaining"],
+    )
+    return refreshed
+
   def reset(self, *, seed=None, env_ids=None, options=None):
     if seed is not None:
       self.seed(seed)
@@ -178,6 +192,10 @@ class VelocityEnv(SuperMimicEnv):
     )
     self.history.reset(ids, noisy[ids])
     self.clean_history.reset(ids, clean[ids])
+    if getattr(self, "motion_prior", None) is not None:
+      fresh = self.motion_prior.empty(self.read_state()[ids[ids >= self.motion_count]])
+      for key, value in fresh.items():
+        self.prior_runtime[key][velocity] = value
     self.obs_buf = self.policy_input()
     return self.obs_buf, self.extras
 
@@ -189,6 +207,7 @@ class VelocityEnv(SuperMimicEnv):
     ):
       raise ValueError("Expected finite actions matching robot joint count")
     action = action.to(self.device).clone()
+    prior_refresh = self.prepare_motion_prior()
     if self.foundation_config.action_clip is not None:
       action.clamp_(
         -self.foundation_config.action_clip, self.foundation_config.action_clip
@@ -206,6 +225,8 @@ class VelocityEnv(SuperMimicEnv):
     velocity_transition = {
       key: value.clone() for key, value in self.command_state.items()
     }
+    if prior_refresh is not None:
+      velocity_transition.update(self.motion_prior.replay_metadata(self.prior_runtime))
     motion_transition = {
       "motion_id": self.motion_id[self.motion_ids].clone(),
       "frame_id": self.frame_id[self.motion_ids].clone(),
@@ -260,6 +281,15 @@ class VelocityEnv(SuperMimicEnv):
       self_collision_cost=collision_cost[v] if collision_cost is not None else None,
     )
     failure = velocity_failure(next_state[v], self.velocity_config)
+    if prior_refresh is not None:
+      prior_reward, prior_metrics = self.motion_prior.reward(
+        self.prior_runtime, next_state[v]
+      )
+      velocity_metrics["base_reward"] = reward[v].clone()
+      reward[v] += prior_reward
+      velocity_metrics.update(prior_metrics)
+      velocity_metrics["prior_refresh"] = prior_refresh.float()
+      self.motion_prior.advance(self.prior_runtime, next_state[v])
     physical_failure = failure["height_failure"] | failure["tilt_failure"]
     terminated[v] = physical_failure
     metrics.update({"velocity/" + k: b for k, b in velocity_metrics.items()})

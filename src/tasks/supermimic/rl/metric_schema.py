@@ -23,6 +23,7 @@ VELOCITY_REWARDS = (
   "torso_angular_velocity",
   "stand_still",
   "self_collisions",
+  "prior_reward",
 )
 MOTION_ERRORS = {
   "body_position_error": "body_position_m",
@@ -66,6 +67,12 @@ TASK_UPDATE_METRICS = {
   "actor_gradient_norm": "gradient/{task}/actor_preclip_norm",
   "survival": "diagnostic/{task}/imagined_survival",
   "warmup_skipped": "diagnostic/{task}/warmup_skipped",
+  "imagined_prior_reward": "diagnostic/{task}/imagined_prior_reward_per_step",
+  "imagined_prior_pose_mae": "diagnostic/{task}/imagined_prior_pose_mae_rad",
+  "imagined_prior_target_due": "diagnostic/{task}/imagined_prior_target_due_fraction",
+  "imagined_prior_valid": "diagnostic/{task}/imagined_prior_valid_fraction",
+  "prior_inference_seconds": "performance/{task}/prior_host_dispatch_seconds_cumulative",
+  "prior_inference_calls": "performance/{task}/prior_inference_calls_cumulative",
 }
 
 
@@ -84,6 +91,11 @@ def is_collection_metric(key):
     "physical_failure",
     "action_change",
     "reward_per_step",
+    "base_reward",
+    "prior_pose_mae",
+    "prior_target_due",
+    "prior_valid",
+    "prior_refresh",
   )
 
 
@@ -120,7 +132,11 @@ def classified_metrics(record, *, include_collection=None):
       if key in record and record[key] is not None:
         values[term] = record[key]
         result[f"reward/{task}/{term}"] = record[key]
-    if all(term in values for term in terms if term != "self_collisions"):
+    if all(
+      term in values
+      for term in terms
+      if term not in ("self_collisions", "prior_reward")
+    ):
       result[f"reward/{task}/total_per_step"] = sum(values.values())
     for key, label in errors.items():
       source = f"{task}/{key}"
@@ -173,6 +189,16 @@ def completed_episode_metrics(report):
         result[f"reward/{task}/{term}"] = means[term] / count
     result[f"reward/{task}/total_per_second"] = sums["reward_per_step"] / denominator
     result[f"reward/{task}/total_per_step"] = means["reward_per_step"] / count
+    if "base_reward" in sums:
+      result[f"reward/{task}/base_per_second"] = sums["base_reward"] / denominator
+      result[f"error/{task}/prior_pose_mae_rad"] = sums["prior_pose_mae"] / max(
+        sums["prior_target_due"], 1
+      )
+      result[f"diagnostic/{task}/prior_valid_fraction"] = means["prior_valid"] / count
+      result[f"diagnostic/{task}/prior_target_due_fraction"] = (
+        means["prior_target_due"] / count
+      )
+      result[f"diagnostic/{task}/prior_refresh_count"] = sums["prior_refresh"]
     for source, name in errors.items():
       if source in means:
         result[f"error/{task}/{name}"] = means[source] / count

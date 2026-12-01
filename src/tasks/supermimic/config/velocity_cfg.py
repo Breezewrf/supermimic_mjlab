@@ -38,6 +38,7 @@ class VelocityConfig:
   tracking_angular_xy_weight: float = 0.0
   alignment_weight: float = 0.1
   warmup_updates: int = 500
+  motion_prior_weight: float = 0.1
 
   def __post_init__(self):
     if self.stand_still_reference not in ("motionbrick", "unitree"):
@@ -76,6 +77,7 @@ class VelocityConfig:
         self.command_deadband,
         self.tracking_vertical_weight,
         self.tracking_angular_xy_weight,
+        self.motion_prior_weight,
       )
     ):
       raise ValueError(

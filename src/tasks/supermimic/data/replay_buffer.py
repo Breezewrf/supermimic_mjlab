@@ -235,6 +235,14 @@ class ReplayBuffer:
 
     def valid(starts, envs):
       eligible = self._history_indices(starts, envs, history_length)[1]
+      if "prior_phase" in self.data:
+        slots = starts % self.capacity
+        anchor = starts - torch.where(
+          self.data["prior_valid"][slots, envs],
+          self.data["prior_phase"][slots, envs],
+          0,
+        )
+        eligible &= self._history_indices(anchor, envs, history_length)[1]
       if horizon is not None:
         slots = starts % self.capacity
         motion = self.data["motion_id"][slots, envs]
@@ -250,6 +258,13 @@ class ReplayBuffer:
     for key in ("observation", "clean_observation"):
       result["history" if key == "observation" else "clean_history"] = self.data[key][
         history_slots, envs[:, None]
+      ].clone()
+    if "prior_phase" in self.data:
+      result["state_history"] = self.data["state"][history_slots, envs[:, None]].clone()
+      anchor = starts - torch.where(result["prior_valid"], result["prior_phase"], 0)
+      anchor_slots, _ = self._history_indices(anchor, envs, history_length)
+      result["prior_anchor_history"] = self.data["state"][
+        anchor_slots, envs[:, None]
       ].clone()
     return result
 

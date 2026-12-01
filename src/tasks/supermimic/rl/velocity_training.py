@@ -30,6 +30,7 @@ class VelocityTrainer(OnlineTrainer):
     total_iterations=1000,
     stage="joint",
     freeze_world_model=False,
+    motion_prior=None,
   ):
     if stage not in ("motion", "warmup", "joint"):
       raise ValueError("Unknown velocity training stage")
@@ -43,12 +44,17 @@ class VelocityTrainer(OnlineTrainer):
       raise ValueError("Too many critic minibatches for each interface")
     if env.foundation_config.self_collisions != config.self_collisions:
       raise ValueError("Environment and world model self-collision settings differ")
+    if motion_prior is not None and config.capacity < 40:
+      raise ValueError("Motion prior requires replay capacity >= 40")
     super().__init__(env, metadata, config, total_iterations=total_iterations)
     self.stage = stage
     self.freeze_world_model = freeze_world_model
     if self.freeze_world_model:
       self.world.requires_grad_(False)
     self.velocity_config = env.velocity_config
+    self.motion_prior = motion_prior
+    if motion_prior is not None:
+      motion_prior.weight = self.velocity_config.motion_prior_weight
     self.velocity_encoder = VelocityEncoder(
       self.velocity_config.command_scale, config.amp, self.actor.observation_dim
     ).to(self.device)
@@ -57,6 +63,7 @@ class VelocityTrainer(OnlineTrainer):
       self.velocity_config.command_scale,
       config.critic_dims,
       config.amp,
+      prior_dim=motion_prior.critic_dim if motion_prior is not None else 0,
     ).to(self.device)
     self.velocity_optimizer = torch.optim.Adam(
       self.velocity_encoder.parameters(),
@@ -87,8 +94,11 @@ class VelocityTrainer(OnlineTrainer):
     self.warmup_completed = 0
     self.velocity_critic_updates = 0
     self.world_pretrained = False
+    self.env.motion_prior = None
     self.env.reference_only = self.training_stage != "joint"
     self.env.reset()
+    if motion_prior is not None:
+      self.env.attach_motion_prior(motion_prior)
     self.env.randomize_initial_episode_progress()
 
   @property
@@ -123,6 +133,12 @@ class VelocityTrainer(OnlineTrainer):
         self.actor.obs_norm.update(observations)
         self.actor.goal_norm.update(goal)
       physical = self.env.read_state()
+      prior_features = None
+      if self.motion_prior is not None:
+        self.env.prepare_motion_prior()
+        prior_features = self.motion_prior.critic_features(
+          self.env.prior_runtime, self.env.command_state
+        )
       self.critic.update_normalization(
         self.critic.features(
           physical[m], inputs["future_reference"], self.env.context[m], goal
@@ -134,6 +150,7 @@ class VelocityTrainer(OnlineTrainer):
           inputs["command"],
           self.env.previous_action[v],
           self.env.context[v],
+          prior_features,
         )
       )
       action = torch.empty(
@@ -183,6 +200,13 @@ class VelocityTrainer(OnlineTrainer):
       "collection_seconds": time.perf_counter() - started,
       "collected_transitions": steps * self.env.num_envs,
     }
+    if self.motion_prior is not None:
+      self.last_collection.update(
+        {
+          "velocity/prior_inference_seconds": self.motion_prior.inference_seconds,
+          "velocity/prior_inference_calls": self.motion_prior.inference_calls,
+        }
+      )
     return self.last_collection
 
   def bootstrap(self):
@@ -443,6 +467,7 @@ class VelocityTrainer(OnlineTrainer):
         sensor_noise=self.env.foundation_config.sensor_noise,
         control_step=self.env.control_steps,
         kernels=self.velocity_kernels,
+        motion_prior=self.motion_prior,
       )
       loss = (
         -trace["objective"]
@@ -462,6 +487,9 @@ class VelocityTrainer(OnlineTrainer):
     }
     metrics["velocity/survival"] = float(trace["survival"].detach().mean())
     metrics["velocity/actor_gradient_norm"] = norm
+    if self.motion_prior is not None:
+      for key in ("prior_reward", "prior_pose_mae", "prior_target_due", "prior_valid"):
+        metrics["velocity/imagined_" + key] = float(trace[key].detach())
     critic_trace = {
       key: trace[key].detach()
       for key in ("rewards", "continuation", "values", "critic_features", "mask")
@@ -533,6 +561,8 @@ class VelocityTrainer(OnlineTrainer):
 
   def state_dict(self):
     result = super().state_dict()
+    if self.motion_prior is not None:
+      result["motion_prior"] = self.motion_prior.checkpoint()
     result.update(
       {
         "kind": "supermimic_velocity_online",
@@ -566,6 +596,15 @@ class VelocityTrainer(OnlineTrainer):
   def load_state_dict(self, saved, *, allow_timing_override=False):
     if saved.get("kind") != "supermimic_velocity_online":
       raise ValueError("Expected a velocity training checkpoint")
+    if ("motion_prior" in saved) != (self.motion_prior is not None):
+      raise ValueError("Resume requires the saved motion prior/critic configuration")
+    if self.motion_prior is not None:
+      if saved["motion_prior"]["config"] != self.motion_prior.model.config.to_dict():
+        raise ValueError("Motion prior configuration mismatch")
+      if saved["motion_prior"]["joint_names"] != self.motion_prior.joint_names:
+        raise ValueError("Motion prior joints mismatch")
+      self.motion_prior.model.load_state_dict(saved["motion_prior"]["model"])
+      self.motion_prior.source = saved["motion_prior"].get("source", {})
     saved_velocity = saved["velocity_config"]
     current_velocity = asdict(self.velocity_config)
     timing = {
@@ -579,6 +618,7 @@ class VelocityTrainer(OnlineTrainer):
       "tracking_angular_xy_weight",
       "self_collision_weight",
       "stand_still_reference",
+      "motion_prior_weight",
     }
     if (
       saved_velocity.keys() - current_velocity.keys()

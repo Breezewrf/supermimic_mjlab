@@ -22,6 +22,7 @@ from src.tasks.supermimic.config.rl_cfg import OnlineConfig
 from src.tasks.supermimic.config.task_cfg import FoundationConfig
 from src.tasks.supermimic.config.velocity_cfg import VelocityConfig
 from src.tasks.supermimic.data.world_model_data import file_sha256
+from src.tasks.supermimic.mdp.motion_prior import MotionPriorReward
 from src.tasks.supermimic.models.kinematics import robot_metadata
 from src.tasks.supermimic.rl.checkpoints import save_checkpoint, training_config
 from src.tasks.supermimic.rl.inference import validate_environment
@@ -70,6 +71,16 @@ def parser():
     help="Enable G1 self contacts and Unitree exclusions (new runs: enabled)",
   )
   p.add_argument("--resume", type=Path)
+  p.add_argument(
+    "--motion-prior-checkpoint",
+    type=Path,
+    help="Frozen pose prior; omitted for the baseline, embedded on resume",
+  )
+  p.add_argument(
+    "--motion-prior-weight",
+    type=float,
+    help="Nonnegative pose reward weight (new prior runs: 0.1)",
+  )
   p.add_argument("--device", default="cuda:0")
   p.add_argument("--output", type=Path)
   p.add_argument(
@@ -161,6 +172,12 @@ def main():
   argument_parser = parser()
   args = argument_parser.parse_args()
   validate_logging_arguments(argument_parser, args)
+  if args.motion_prior_weight is not None and not (
+    args.motion_prior_checkpoint or args.resume
+  ):
+    argument_parser.error(
+      "--motion-prior-weight requires --motion-prior-checkpoint or --resume"
+    )
   if (
     min(args.iterations, args.checkpoint_interval, args.log_interval) < 1
     or args.initial_evaluation_steps < 0
@@ -208,6 +225,15 @@ def main():
     ].get("self_collision_weight", -1.0):
       argument_parser.error("Resume requires the saved self-collision weight")
     velocity = VelocityConfig(**saved["velocity_config"])
+    if args.motion_prior_checkpoint is not None:
+      argument_parser.error(
+        "Resume uses the embedded motion prior; omit --motion-prior-checkpoint"
+      )
+    if (
+      args.motion_prior_weight is not None
+      and args.motion_prior_weight != velocity.motion_prior_weight
+    ):
+      argument_parser.error("Resume requires the saved motion prior weight")
     if (
       args.curriculum_steps is not None
       and args.curriculum_steps != velocity.curriculum_steps
@@ -293,6 +319,7 @@ def main():
         "stand_still_weight",
         "self_collision_weight",
         "stand_still_reference",
+        "motion_prior_weight",
       ):
         if getattr(args, key) is not None:
           settings[key] = getattr(args, key)
@@ -352,11 +379,34 @@ def main():
     if saved is None
     else saved.get("initialization_collision_transfer", {}),
   }
+  metadata = robot_metadata(args.robot, self_collisions=cfg.self_collisions)
+  motion_prior = None
+  if saved is not None and "motion_prior" in saved:
+    motion_prior = MotionPriorReward(
+      saved["motion_prior"],
+      metadata["joint_names"],
+      args.device,
+      velocity.motion_prior_weight,
+    )
+  elif args.motion_prior_checkpoint is not None:
+    motion_prior = MotionPriorReward.load(
+      args.motion_prior_checkpoint,
+      metadata["joint_names"],
+      args.device,
+      velocity.motion_prior_weight,
+    )
+  if motion_prior is not None:
+    if cfg.capacity < 40:
+      argument_parser.error("Motion prior requires replay capacity >= 40")
+    run["motion_prior"] = motion_prior.source | {
+      "config": motion_prior.model.config.to_dict(),
+      "weight": velocity.motion_prior_weight,
+      "timing_scope": "host dispatch; CUDA work is asynchronous",
+    }
   args.output.mkdir(parents=True, exist_ok=bool(saved))
   write_json(args.output / "config.json", run)
   console = VelocityConsoleReporter(args.iterations, args.log_format)
   console.message(f"Initializing simulation; details: {args.output / 'simulator.log'}")
-  metadata = robot_metadata(args.robot, self_collisions=cfg.self_collisions)
   initial_motion_report = None
   with TrainingRuntime(args, args.output, console) as runtime:
     with simulator_output(runtime.sim_log, verbose=args.verbose_sim):
@@ -385,6 +435,7 @@ def main():
         total_iterations=args.iterations,
         stage=stage,
         freeze_world_model=freeze_world_model,
+        motion_prior=motion_prior,
       )
       trainer.initialization_collision_transfer = run[
         "initialization_collision_transfer"

@@ -65,6 +65,7 @@ def imagine_velocity(
   control_step=0,
   reference_only=False,
   kernels=None,
+  motion_prior=None,
 ):
   if horizon < 1:
     raise ValueError("Imagination horizon must be positive")
@@ -74,6 +75,10 @@ def imagine_velocity(
   )
   state, history = starts["state"].detach(), starts["history"].detach()
   context = starts["context"].detach()
+  prior_runtime = (
+    motion_prior.restore_starts(starts) if motion_prior is not None else None
+  )
+  prior_rewards, prior_due, prior_errors, prior_valid = [], [], [], []
   previous = history[:, -1, -actor.default_q.numel() :]
   states, actions, latents, rewards, continuation, features, values = (
     [state],
@@ -98,8 +103,13 @@ def imagine_velocity(
       alignment_targets[alignment_mask] = actor.encode_motion(goal)
   for t in range(horizon):
     command = sequence["command"][:, t]
+    schedule = {key: value[:, t] for key, value in sequence.items()}
+    prior_features = None
+    if motion_prior is not None:
+      motion_prior.prepare(prior_runtime, command, schedule["command_remaining"])
+      prior_features = motion_prior.critic_features(prior_runtime, schedule)
     with torch.no_grad():
-      f = critic.features(state, command, previous, context)
+      f = critic.features(state, command, previous, context, prior_features)
       features.append(f)
       values.append(critic.forward_features(f))
     if kernels is None:
@@ -120,6 +130,14 @@ def imagine_velocity(
       reward = reward + cfg.self_collision_weight * STEP_DT * world.collision_cost(
         state, action, context
       )
+    if motion_prior is not None:
+      prior_reward, prior_metrics = motion_prior.reward(prior_runtime, next_state)
+      reward = reward + prior_reward
+      prior_rewards.append(prior_reward)
+      prior_due.append(prior_metrics["prior_target_due"])
+      prior_errors.append(prior_metrics["prior_pose_mae"])
+      prior_valid.append(prior_metrics["prior_valid"])
+      motion_prior.advance(prior_runtime, next_state)
     history = torch.cat((history[:, 1:], observation[:, None]), 1)
     state, previous = next_state, action
     states.append(state)
@@ -127,7 +145,16 @@ def imagine_velocity(
     latents.append(latent)
     rewards.append(reward)
     continuation.append(1 - failure)
-  terminal = critic(state, sequence["command"][:, -1], previous, context)
+  terminal_prior = None
+  if motion_prior is not None:
+    schedule = {key: value[:, -1] for key, value in sequence.items()}
+    motion_prior.prepare(
+      prior_runtime, schedule["command"], schedule["command_remaining"]
+    )
+    terminal_prior = motion_prior.critic_features(prior_runtime, schedule)
+  terminal = critic(
+    state, sequence["command"][:, -1], previous, context, terminal_prior
+  )
   values.append(terminal.detach())
   rewards, continuation = torch.stack(rewards, 1), torch.stack(continuation, 1)
   alive = continuation.cumprod(1)
@@ -137,7 +164,7 @@ def imagine_velocity(
   bootstrap_objective = gamma**horizon * alive[:, -1] * terminal
   mse = (torch.stack(latents, 1) - alignment_targets).square().mean(-1)
   alignment = (mse * alignment_mask).sum() / alignment_mask.sum().clamp_min(1)
-  return {
+  result = {
     "objective": (reward_objective + bootstrap_objective).mean(),
     "reward_objective": reward_objective.mean(),
     "bootstrap_objective": bootstrap_objective.mean(),
@@ -154,3 +181,14 @@ def imagine_velocity(
     "history": history,
     "commands": sequence["command"],
   }
+  if motion_prior is not None:
+    due = torch.stack(prior_due, 1)
+    result.update(
+      {
+        "prior_reward": torch.stack(prior_rewards, 1).mean(),
+        "prior_pose_mae": torch.stack(prior_errors, 1).sum() / due.sum().clamp_min(1),
+        "prior_target_due": due.mean(),
+        "prior_valid": torch.stack(prior_valid, 1).mean(),
+      }
+    )
+  return result

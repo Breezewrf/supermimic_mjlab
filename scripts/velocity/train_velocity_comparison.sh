@@ -17,6 +17,8 @@ Options:
   --self-collision-weight VALUE               (default: -1.0; 0 disables penalty)
   --actor-checkpoint PATH
   --world-checkpoint PATH
+  --motion-prior-checkpoint PATH              Frozen pose prior (default: disabled)
+  --motion-prior-weight VALUE                 (default: 0.1)
   --iterations N                             (default: 5000)
   --curriculum-steps N                        (default: VelocityConfig)
   --checkpoint-interval N                    (default: 1000)
@@ -30,6 +32,8 @@ collision_name=off
 collision_weight=-1.0
 actor_checkpoint=
 world_checkpoint=
+motion_prior_checkpoint=
+motion_prior_weight=
 dry_run=false
 iterations=5000
 curriculum_steps=
@@ -37,7 +41,7 @@ checkpoint_interval=1000
 positional=()
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --stand-still-reference|--stand-still-weight|--self-collision-weight|--actor-checkpoint|--world-checkpoint|--iterations|--curriculum-steps|--checkpoint-interval)
+    --stand-still-reference|--stand-still-weight|--self-collision-weight|--actor-checkpoint|--world-checkpoint|--motion-prior-checkpoint|--motion-prior-weight|--iterations|--curriculum-steps|--checkpoint-interval)
       if [[ $# -lt 2 || -z "$2" ]]; then echo "Missing value for $1" >&2; exit 2; fi
       case "$1" in
         --stand-still-reference) reference=$2 ;;
@@ -45,6 +49,8 @@ while [[ $# -gt 0 ]]; do
         --self-collision-weight) collision_weight=$2 ;;
         --actor-checkpoint) actor_checkpoint=$2 ;;
         --world-checkpoint) world_checkpoint=$2 ;;
+        --motion-prior-checkpoint) motion_prior_checkpoint=$2 ;;
+        --motion-prior-weight) motion_prior_weight=$2 ;;
         --iterations) iterations=$2 ;;
         --curriculum-steps) curriculum_steps=$2 ;;
         --checkpoint-interval) checkpoint_interval=$2 ;;
@@ -207,6 +213,12 @@ command=(.venv/bin/python scripts/train_velocity.py \
   --initial-evaluation-steps "$initial_evaluation_steps" \
   --no-compile --checkpoint-interval "$checkpoint_interval" --output "$output" --tensorboard
 )
+if [[ -n "$motion_prior_checkpoint" ]]; then
+  command+=(--motion-prior-checkpoint "$motion_prior_checkpoint")
+fi
+if [[ -n "$motion_prior_weight" ]]; then
+  command+=(--motion-prior-weight "$motion_prior_weight")
+fi
 printf 'Stand-still: reference=%s weight=%s | Self-collisions: %s weight=%s | World: %s\n' "$reference" "$stand_weight" "$collision_name" "$collision_weight" "$mode"
 printf 'Schedule: iterations=%s curriculum_steps=%s checkpoint_interval=%s\n' "$iterations" "$curriculum_steps" "$checkpoint_interval"
 printf 'Output: %s\n' "$output"
