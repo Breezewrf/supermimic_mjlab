@@ -76,11 +76,13 @@ class VelocityTrainer(OnlineTrainer):
       config.seed + 20,
       task="velocity",
     )
+    self.variable_posture = getattr(env, "variable_posture", None)
     self.velocity_kernels = VelocityKernels(
       self.actor,
       self.velocity_encoder,
       self.world,
       self.velocity_config,
+      variable_posture=self.variable_posture,
       enabled=config.compile and self.device.startswith("cuda"),
     )
     self.velocity_updates = 0
@@ -443,6 +445,7 @@ class VelocityTrainer(OnlineTrainer):
         sensor_noise=self.env.foundation_config.sensor_noise,
         control_step=self.env.control_steps,
         kernels=self.velocity_kernels,
+        variable_posture=self.variable_posture,
       )
       loss = (
         -trace["objective"]
@@ -561,6 +564,8 @@ class VelocityTrainer(OnlineTrainer):
       "velocity_critic_optimizer",
     ):
       result[name] = getattr(self, name).state_dict()
+    if self.variable_posture is not None:
+      result["variable_posture"] = self.variable_posture.to_dict()
     return result
 
   def load_state_dict(self, saved, *, allow_timing_override=False):
@@ -579,6 +584,8 @@ class VelocityTrainer(OnlineTrainer):
       "tracking_angular_xy_weight",
       "self_collision_weight",
       "stand_still_reference",
+      "variable_posture_weight",
+      "variable_posture_min_std",
     }
     if (
       saved_velocity.keys() - current_velocity.keys()

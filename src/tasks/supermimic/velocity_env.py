@@ -26,6 +26,7 @@ class VelocityEnv(SuperMimicEnv):
     *,
     motion_envs=0,
     training=False,
+    variable_posture=None,
   ):
     if (
       config.relative_orientation
@@ -40,7 +41,12 @@ class VelocityEnv(SuperMimicEnv):
     self.motion_count, self.training_tasks = motion_envs, training
     self.reference_only = False
     self.command_override = None
+    self.variable_posture = (
+      variable_posture.to(device) if variable_posture is not None else None
+    )
     super().__init__(config, device)
+    if self.variable_posture is not None:
+      self.variable_posture = self.variable_posture.select_joints(self.robot.joint_names)
 
   def _load_library(self, config, device):
     return super()._load_library(config, device) if self.training_tasks else None
@@ -258,6 +264,7 @@ class VelocityEnv(SuperMimicEnv):
       self.robot.data.default_joint_pos[v],
       self.velocity_config,
       self_collision_cost=collision_cost[v] if collision_cost is not None else None,
+      variable_posture=self.variable_posture,
     )
     failure = velocity_failure(next_state[v], self.velocity_config)
     physical_failure = failure["height_failure"] | failure["tilt_failure"]

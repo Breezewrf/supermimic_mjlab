@@ -1,0 +1,219 @@
+"""Differentiable 3D trilinear variable-posture table extracted from MotionBrick."""
+
+from __future__ import annotations
+
+import hashlib
+from pathlib import Path
+
+import torch
+from torch import Tensor
+
+SCHEMA_VERSION = 1
+
+
+def _axis_brackets(axis: Tensor, coord: Tensor) -> tuple[Tensor, Tensor, Tensor]:
+  clamped = coord.clamp(axis[0], axis[-1])
+  if axis.numel() == 1:
+    zeros = torch.zeros_like(clamped, dtype=torch.long)
+    return zeros, zeros, torch.zeros_like(clamped)
+  right = torch.searchsorted(axis, clamped, right=True)
+  i0 = (right - 1).clamp(0, axis.numel() - 2)
+  i1 = i0 + 1
+  span = (axis[i1] - axis[i0]).clamp_min(1e-8)
+  weight = ((clamped - axis[i0]) / span).clamp(0.0, 1.0)
+  return i0, i1, weight
+
+
+class VariablePostureTable:
+  """Command-conditioned (q_mean, q_std) lookup with smooth trilinear interpolation."""
+
+  def __init__(
+    self,
+    axes: tuple[Tensor, Tensor, Tensor],
+    q_mean: Tensor,
+    q_std: Tensor,
+    joint_names: list[str] | tuple[str, ...],
+    *,
+    observed_mask: Tensor | None = None,
+    metadata: dict | None = None,
+    device: str | torch.device = "cpu",
+  ):
+    if len(axes) != 3:
+      raise ValueError("Expected three command axes (vx, vy, wz)")
+    parsed_axes = tuple(
+      torch.as_tensor(ax, dtype=torch.float32, device=device) for ax in axes
+    )
+    for ax in parsed_axes:
+      if ax.ndim != 1 or ax.numel() < 1 or not torch.isfinite(ax).all():
+        raise ValueError("Each command axis must be a nonempty finite 1D tensor")
+      if ax.numel() > 1 and not (ax[1:] > ax[:-1]).all():
+        raise ValueError("Command axes must be strictly increasing")
+    grid_shape = tuple(int(ax.numel()) for ax in parsed_axes)
+    mean = torch.as_tensor(q_mean, dtype=torch.float32, device=device)
+    std = torch.as_tensor(q_std, dtype=torch.float32, device=device)
+    names = list(joint_names)
+    expected_shape = (*grid_shape, len(names))
+    if mean.shape != expected_shape or std.shape != expected_shape:
+      raise ValueError(
+        f"Expected posture grid shape {expected_shape}, got {tuple(mean.shape)} and {tuple(std.shape)}"
+      )
+    if not torch.isfinite(mean).all() or not torch.isfinite(std).all():
+      raise ValueError("Posture table contains nonfinite values")
+    if (std < 0).any():
+      raise ValueError("Posture std must be nonnegative")
+    if observed_mask is None:
+      mask = torch.ones(grid_shape, dtype=torch.bool, device=device)
+    else:
+      mask = torch.as_tensor(observed_mask, dtype=torch.bool, device=device)
+      if mask.shape != grid_shape:
+        raise ValueError(
+          f"Expected observed_mask shape {grid_shape}, got {tuple(mask.shape)}"
+        )
+    self.axes = parsed_axes
+    self.q_mean = mean.contiguous()
+    self.q_std = std.contiguous()
+    self.joint_names = names
+    self.observed_mask = mask.contiguous()
+    self.metadata = dict(metadata or {})
+    self._packed = torch.cat((self.q_mean, self.q_std), dim=-1).contiguous()
+
+  @property
+  def device(self) -> torch.device:
+    return self.q_mean.device
+
+  @property
+  def num_joints(self) -> int:
+    return len(self.joint_names)
+
+  @property
+  def grid_shape(self) -> tuple[int, int, int]:
+    return tuple(int(ax.numel()) for ax in self.axes)
+
+  def to(self, device: str | torch.device) -> VariablePostureTable:
+    return VariablePostureTable(
+      self.axes,
+      self.q_mean,
+      self.q_std,
+      self.joint_names,
+      observed_mask=self.observed_mask,
+      metadata=self.metadata,
+      device=device,
+    )
+
+  def select_joints(
+    self, joint_names: list[str] | tuple[str, ...]
+  ) -> VariablePostureTable:
+    target = list(joint_names)
+    if target == self.joint_names:
+      return self
+    index = {name: i for i, name in enumerate(self.joint_names)}
+    missing = [name for name in target if name not in index]
+    if missing:
+      raise ValueError(f"Variable posture table missing joints: {missing}")
+    order = torch.tensor(
+      [index[name] for name in target], dtype=torch.long, device=self.device
+    )
+    return VariablePostureTable(
+      self.axes,
+      self.q_mean.index_select(-1, order),
+      self.q_std.index_select(-1, order),
+      target,
+      observed_mask=self.observed_mask,
+      metadata=self.metadata,
+      device=self.device,
+    )
+
+  def query(self, command: Tensor, *, min_std: float = 0.05) -> tuple[Tensor, Tensor]:
+    if command.shape[-1] != 3:
+      raise ValueError(f"Expected command shape [..., 3], got {tuple(command.shape)}")
+    ax_x, ax_y, ax_z = self.axes
+    x0, x1, wx = _axis_brackets(ax_x, command[..., 0])
+    y0, y1, wy = _axis_brackets(ax_y, command[..., 1])
+    z0, z1, wz = _axis_brackets(ax_z, command[..., 2])
+    wx1 = wx.unsqueeze(-1)
+    wy1 = wy.unsqueeze(-1)
+    wz1 = wz.unsqueeze(-1)
+    wx0 = 1.0 - wx1
+    wy0 = 1.0 - wy1
+    wz0 = 1.0 - wz1
+    packed = self._packed
+    c00 = packed[x0, y0, z0] * wz0 + packed[x0, y0, z1] * wz1
+    c01 = packed[x0, y1, z0] * wz0 + packed[x0, y1, z1] * wz1
+    c10 = packed[x1, y0, z0] * wz0 + packed[x1, y0, z1] * wz1
+    c11 = packed[x1, y1, z0] * wz0 + packed[x1, y1, z1] * wz1
+    c0 = c00 * wy0 + c01 * wy1
+    c1 = c10 * wy0 + c11 * wy1
+    interpolated = c0 * wx0 + c1 * wx1
+    q_mean, q_std = interpolated.split(self.num_joints, dim=-1)
+    return q_mean, q_std.clamp_min(min_std)
+
+  def reward(self, q: Tensor, command: Tensor, *, min_std: float = 0.05) -> Tensor:
+    q_mean, q_std = self.query(command, min_std=min_std)
+    normalized_error_sq = ((q - q_mean) / q_std).square().mean(dim=-1)
+    return torch.exp(-normalized_error_sq)
+
+  def to_dict(self) -> dict:
+    return {
+      "kind": "supermimic_variable_posture_table",
+      "schema_version": SCHEMA_VERSION,
+      "axes": [ax.detach().cpu().clone() for ax in self.axes],
+      "q_mean": self.q_mean.detach().cpu().clone(),
+      "q_std": self.q_std.detach().cpu().clone(),
+      "observed_mask": self.observed_mask.detach().cpu().clone(),
+      "joint_names": list(self.joint_names),
+      "metadata": dict(self.metadata),
+    }
+
+  def save(self, path: str | Path) -> Path:
+    destination = Path(path)
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    torch.save(self.to_dict(), destination)
+    return destination
+
+  @classmethod
+  def from_dict(
+    cls,
+    payload: dict,
+    *,
+    joint_names: list[str] | tuple[str, ...] | None = None,
+    device: str | torch.device = "cpu",
+  ) -> VariablePostureTable:
+    if payload.get("kind") != "supermimic_variable_posture_table":
+      raise ValueError("Expected a supermimic_variable_posture_table checkpoint")
+    if payload.get("schema_version") != SCHEMA_VERSION:
+      raise ValueError(
+        f"Unsupported variable posture schema version: {payload.get('schema_version')}"
+      )
+    table = cls(
+      tuple(payload["axes"]),
+      payload["q_mean"],
+      payload["q_std"],
+      payload["joint_names"],
+      observed_mask=payload.get("observed_mask"),
+      metadata=payload.get("metadata"),
+      device=device,
+    )
+    if joint_names is not None:
+      table = table.select_joints(joint_names)
+    return table
+
+  @classmethod
+  def load(
+    cls,
+    path: str | Path,
+    *,
+    joint_names: list[str] | tuple[str, ...] | None = None,
+    device: str | torch.device = "cpu",
+  ) -> VariablePostureTable:
+    source_path = Path(path)
+    payload = torch.load(source_path, map_location="cpu", weights_only=True)
+    digest = hashlib.sha256()
+    with source_path.open("rb") as handle:
+      for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+        digest.update(chunk)
+    metadata = dict(payload.get("metadata") or {})
+    metadata["source_file"] = str(source_path.resolve())
+    metadata["source_sha256"] = digest.hexdigest()
+    payload = dict(payload)
+    payload["metadata"] = metadata
+    return cls.from_dict(payload, joint_names=joint_names, device=device)

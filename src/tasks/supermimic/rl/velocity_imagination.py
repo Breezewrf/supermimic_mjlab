@@ -15,7 +15,9 @@ def velocity_step(actor, encoder, world, state, history, command, context):
   return next_state, action, observation, latent
 
 
-def velocity_signals(world, state, command, action, previous_action, cfg):
+def velocity_signals(
+  world, state, command, action, previous_action, cfg, variable_posture=None
+):
   reward, _ = velocity_reward(
     state,
     world.kinematics(state),
@@ -25,12 +27,23 @@ def velocity_signals(world, state, command, action, previous_action, cfg):
     world.kinematics.joint_limits,
     world.kinematics.default_q,
     cfg,
+    variable_posture=variable_posture,
   )
   return reward, velocity_failure(state, cfg)["termination_probability"]
 
 
 class VelocityKernels:
-  def __init__(self, actor, encoder, world, cfg, *, enabled=False, backend="inductor"):
+  def __init__(
+    self,
+    actor,
+    encoder,
+    world,
+    cfg,
+    *,
+    variable_posture=None,
+    enabled=False,
+    backend="inductor",
+  ):
     def build(fn):
       return (
         torch.compile(fn, backend=backend, fullgraph=True, dynamic=False)
@@ -45,7 +58,7 @@ class VelocityKernels:
     )
     self.signals = build(
       lambda state, command, action, previous: velocity_signals(
-        world, state, command, action, previous, cfg
+        world, state, command, action, previous, cfg, variable_posture
       )
     )
 
@@ -65,6 +78,7 @@ def imagine_velocity(
   control_step=0,
   reference_only=False,
   kernels=None,
+  variable_posture=None,
 ):
   if horizon < 1:
     raise ValueError("Imagination horizon must be positive")
@@ -107,7 +121,7 @@ def imagine_velocity(
         actor, encoder, world, state, history, command, context
       )
       reward, failure = velocity_signals(
-        world, next_state, command, action, previous, cfg
+        world, next_state, command, action, previous, cfg, variable_posture
       )
     else:
       next_state, action, observation, latent = kernels.step(

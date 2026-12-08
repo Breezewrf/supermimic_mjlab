@@ -38,6 +38,8 @@ class VelocityConfig:
   tracking_angular_xy_weight: float = 0.0
   alignment_weight: float = 0.1
   warmup_updates: int = 500
+  variable_posture_weight: float = 0.0
+  variable_posture_min_std: float = 0.05
 
   def __post_init__(self):
     if self.stand_still_reference not in ("motionbrick", "unitree"):
@@ -76,11 +78,17 @@ class VelocityConfig:
         self.command_deadband,
         self.tracking_vertical_weight,
         self.tracking_angular_xy_weight,
+        self.variable_posture_weight,
       )
     ):
       raise ValueError(
         "Command deadband and tracking weights must be finite and nonnegative"
       )
+    if (
+      not math.isfinite(self.variable_posture_min_std)
+      or self.variable_posture_min_std <= 0
+    ):
+      raise ValueError("variable_posture_min_std must be positive and finite")
     if self.axis_command_probability and any(
       not low <= 0 <= high
       for ranges in (self.initial_ranges, self.final_ranges)

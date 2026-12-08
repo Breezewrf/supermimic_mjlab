@@ -9,6 +9,7 @@ from ..config.morphology import state_layout
 from ..config.task_cfg import MOTION_ANCHOR_INDEX, STEP_DT
 from ..config.velocity_cfg import VelocityConfig
 from .state import quat_apply, quat_inverse_apply, yaw_quat
+from .variable_posture import VariablePostureTable
 
 # MotionBrick locomotion_vx_0_vy_0, frame 1617 (32.34 s), native 29DoF order.
 STAND_STILL_JOINT_POS = (
@@ -67,6 +68,7 @@ def velocity_reward(
   default_q: Tensor,
   cfg: VelocityConfig,
   self_collision_cost: Tensor | None = None,
+  variable_posture: VariablePostureTable | None = None,
 ) -> tuple[Tensor, dict[str, Tensor]]:
   standing_q = default_q
   if cfg.stand_still_reference == "motionbrick":
@@ -115,6 +117,10 @@ def velocity_reward(
   }
   if self_collision_cost is not None:
     terms["self_collisions"] = cfg.self_collision_weight * self_collision_cost
+  if variable_posture is not None and cfg.variable_posture_weight > 0:
+    terms["variable_posture"] = cfg.variable_posture_weight * variable_posture.reward(
+      q, command, min_std=cfg.variable_posture_min_std
+    )
   terms = {key: value * STEP_DT for key, value in terms.items()}
   return torch.stack(list(terms.values())).sum(0), terms | {
     "linear_velocity_error": error[..., :2].norm(dim=-1),

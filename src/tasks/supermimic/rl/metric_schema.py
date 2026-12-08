@@ -23,6 +23,7 @@ VELOCITY_REWARDS = (
   "torso_angular_velocity",
   "stand_still",
   "self_collisions",
+  "variable_posture",
 )
 MOTION_ERRORS = {
   "body_position_error": "body_position_m",
@@ -120,7 +121,11 @@ def classified_metrics(record, *, include_collection=None):
       if key in record and record[key] is not None:
         values[term] = record[key]
         result[f"reward/{task}/{term}"] = record[key]
-    if all(term in values for term in terms if term != "self_collisions"):
+    if all(
+      term in values
+      for term in terms
+      if term not in ("self_collisions", "variable_posture")
+    ):
       result[f"reward/{task}/total_per_step"] = sum(values.values())
     for key, label in errors.items():
       source = f"{task}/{key}"

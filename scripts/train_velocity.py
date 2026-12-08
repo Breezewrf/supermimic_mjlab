@@ -22,6 +22,7 @@ from src.tasks.supermimic.config.rl_cfg import OnlineConfig
 from src.tasks.supermimic.config.task_cfg import FoundationConfig
 from src.tasks.supermimic.config.velocity_cfg import VelocityConfig
 from src.tasks.supermimic.data.world_model_data import file_sha256
+from src.tasks.supermimic.mdp.variable_posture import VariablePostureTable
 from src.tasks.supermimic.models.kinematics import robot_metadata
 from src.tasks.supermimic.rl.checkpoints import save_checkpoint, training_config
 from src.tasks.supermimic.rl.inference import validate_environment
@@ -154,6 +155,21 @@ def parser():
     type=float,
     help="Self-collision penalty weight (default: -1; must be nonpositive)",
   )
+  p.add_argument(
+    "--variable-posture-table",
+    type=Path,
+    help="Extracted MotionBrick (vx, vy, wz) -> (q_mean, q_std) .pt posture table",
+  )
+  p.add_argument(
+    "--variable-posture-weight",
+    type=float,
+    help="Nonnegative variable_posture reward weight (default: 1.0 when table is set, else 0.0)",
+  )
+  p.add_argument(
+    "--variable-posture-min-std",
+    type=float,
+    help="Minimum per-joint std floor in rad for variable_posture (default: 0.05)",
+  )
   return p
 
 
@@ -218,6 +234,18 @@ def main():
       and args.stand_still_reference != velocity.stand_still_reference
     ):
       argument_parser.error("Resume requires the saved stand-still reference")
+    if args.variable_posture_table is not None:
+      argument_parser.error("--resume restores the embedded variable posture table")
+    if (
+      args.variable_posture_weight is not None
+      and args.variable_posture_weight != velocity.variable_posture_weight
+    ):
+      argument_parser.error("Resume requires the saved variable_posture_weight")
+    if (
+      args.variable_posture_min_std is not None
+      and args.variable_posture_min_std != velocity.variable_posture_min_std
+    ):
+      argument_parser.error("Resume requires the saved variable_posture_min_std")
     stage = saved["stage"]
     freeze_world_model = saved.get("freeze_world_model", False)
     if args.stage is not None and args.stage != stage:
@@ -287,16 +315,24 @@ def main():
       if not isinstance(settings, dict):
         raise TypeError("Expected a JSON object")
       settings.setdefault("stand_still_reference", "motionbrick")
+      if args.variable_posture_table is not None:
+        settings.setdefault("variable_posture_weight", 1.0)
       for key in (
         "warmup_updates",
         "curriculum_steps",
         "stand_still_weight",
         "self_collision_weight",
         "stand_still_reference",
+        "variable_posture_weight",
+        "variable_posture_min_std",
       ):
         if getattr(args, key) is not None:
           settings[key] = getattr(args, key)
       velocity = VelocityConfig(**settings)
+      if velocity.variable_posture_weight > 0 and args.variable_posture_table is None:
+        raise ValueError(
+          "--variable-posture-weight > 0 requires --variable-posture-table"
+        )
     except (OSError, ValueError, TypeError) as error:
       argument_parser.error(f"Invalid velocity configuration: {error}")
     stage = args.stage or "joint"
@@ -357,6 +393,21 @@ def main():
   console = VelocityConsoleReporter(args.iterations, args.log_format)
   console.message(f"Initializing simulation; details: {args.output / 'simulator.log'}")
   metadata = robot_metadata(args.robot, self_collisions=cfg.self_collisions)
+  variable_posture = None
+  if saved is not None and "variable_posture" in saved:
+    variable_posture = VariablePostureTable.from_dict(
+      saved["variable_posture"],
+      joint_names=metadata["joint_names"],
+      device=args.device,
+    )
+  elif args.variable_posture_table is not None:
+    variable_posture = VariablePostureTable.load(
+      args.variable_posture_table,
+      joint_names=metadata["joint_names"],
+      device=args.device,
+    )
+  if velocity.variable_posture_weight > 0 and variable_posture is None:
+    raise ValueError("variable_posture_weight > 0 requires a variable posture table")
   initial_motion_report = None
   with TrainingRuntime(args, args.output, console) as runtime:
     with simulator_output(runtime.sim_log, verbose=args.verbose_sim):
@@ -377,6 +428,7 @@ def main():
         args.device,
         motion_envs=cfg.num_envs // 2,
         training=True,
+        variable_posture=variable_posture,
       )
       trainer = runtime.trainer = VelocityTrainer(
         env,
