@@ -6,6 +6,7 @@ from dataclasses import asdict
 
 import torch
 
+from ...motion_prior.config import ModelConfig
 from ..config.task_cfg import DEFAULT_RESET_SOFTMAX_CAP
 from ..config.velocity_cfg import VelocityConfig
 from ..data.episode_statistics import EpisodeSummary
@@ -599,7 +600,10 @@ class VelocityTrainer(OnlineTrainer):
     if ("motion_prior" in saved) != (self.motion_prior is not None):
       raise ValueError("Resume requires the saved motion prior/critic configuration")
     if self.motion_prior is not None:
-      if saved["motion_prior"]["config"] != self.motion_prior.model.config.to_dict():
+      if (
+        ModelConfig.from_dict(saved["motion_prior"]["config"])
+        != self.motion_prior.model.config
+      ):
         raise ValueError("Motion prior configuration mismatch")
       if saved["motion_prior"]["joint_names"] != self.motion_prior.joint_names:
         raise ValueError("Motion prior joints mismatch")

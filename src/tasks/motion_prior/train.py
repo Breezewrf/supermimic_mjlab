@@ -11,16 +11,23 @@ import math
 import os
 import tempfile
 import time
+from dataclasses import replace
 from pathlib import Path
 
 import numpy as np
 import torch
 
 from .budget import TrainingBudget, ValidationSchedule
-from .config import ModelConfig
-from .data import MotionDataset
+from .config import LossConfig, ModelConfig
+from .data import MotionDataset, data_identity
 from .evaluate import evaluate
-from .model import MotionContactMLP, training_loss
+from .model import (
+  MotionContactMLP,
+  initialize_from_payload,
+  model_from_payload,
+  training_loss,
+)
+from .phase import PHASE_SCHEMA
 from .prepare import ROOT, write_json
 from .tensorboard import TensorBoardLogger, TrainingWindow
 
@@ -82,7 +89,20 @@ def main():
   parser.add_argument("--seed", type=int, default=42)
   parser.add_argument("--threads", type=int, default=4)
   parser.add_argument("--device", default="auto")
-  parser.add_argument("--resume", type=Path)
+  startup = parser.add_mutually_exclusive_group()
+  startup.add_argument("--resume", type=Path)
+  startup.add_argument(
+    "--init-checkpoint",
+    type=Path,
+    help="Initialize weights with a fresh optimizer and budget",
+  )
+  parser.add_argument("--phase-mode", choices=("none", "auxiliary", "conditioned"))
+  parser.add_argument("--phase-weight", type=float)
+  loss_options = parser.add_mutually_exclusive_group()
+  loss_options.add_argument(
+    "--loss-config", type=Path, help="JSON LossConfig overrides"
+  )
+  loss_options.add_argument("--loss-preset", choices=("locomotion", "legacy"))
   args = parser.parse_args()
   if (
     min(
@@ -112,6 +132,28 @@ def main():
   torch.manual_seed(args.seed)
   rng = np.random.default_rng(args.seed)
   metadata = json.loads((args.cache / "metadata.json").read_text())["specification"]
+  resumed = (
+    torch.load(args.resume, map_location="cpu", weights_only=True)
+    if args.resume
+    else None
+  )
+  phase_mode = args.phase_mode or (
+    resumed["config"].get("phase_mode", "none") if resumed else "none"
+  )
+  if args.loss_config:
+    loss_config = LossConfig.from_dict(json.loads(args.loss_config.read_text()))
+  elif args.loss_preset:
+    loss_config = LossConfig.legacy() if args.loss_preset == "legacy" else LossConfig()
+  elif resumed:
+    loss_config = (
+      LossConfig.from_dict(resumed["loss_config"])
+      if "loss_config" in resumed
+      else LossConfig.legacy()
+    )
+  else:
+    loss_config = LossConfig()
+  if args.phase_weight is not None:
+    loss_config = replace(loss_config, phase_weight=args.phase_weight)
   config = ModelConfig(
     num_joints=len(metadata["joint_names"]),
     fps=metadata["fps"],
@@ -120,6 +162,7 @@ def main():
     spacing_s=args.spacing_s,
     hidden=tuple(args.hidden),
     predict_velocity=args.predict_velocity,
+    phase_mode=phase_mode,
   )
   dataset = MotionDataset(args.cache, config)
   settings = {
@@ -131,18 +174,21 @@ def main():
   }
   if args.output.exists() and args.resume is None:
     parser.error(f"Output exists: {args.output}; use --resume or a new directory")
-  resumed = None
   if args.resume:
-    resumed = torch.load(args.resume, map_location="cpu", weights_only=True)
     if (
       resumed["fingerprint"] != dataset.fingerprint
-      or resumed["config"] != config.to_dict()
+      or ModelConfig.from_dict(resumed["config"]) != config
       or resumed["settings"] != settings
+      or loss_config
+      != (
+        LossConfig.from_dict(resumed["loss_config"])
+        if "loss_config" in resumed
+        else LossConfig.legacy()
+      )
     ):
       parser.error("Resume cache/model/optimizer settings mismatch")
     split = resumed["split"]
-    model = MotionContactMLP(config)
-    model.load_state_dict(resumed["model"])
+    model = model_from_payload(resumed)
     rng.bit_generator.state = resumed["numpy_rng"]
     torch.random.set_rng_state(resumed["torch_rng"])
     if device.startswith("cuda") and resumed.get("cuda_rng") is not None:
@@ -150,7 +196,43 @@ def main():
   else:
     split = dataset.split(args.seed)
     mean, std, scale = dataset.normalization(split["train"])
-    model = MotionContactMLP(config, mean, std, scale)
+    model = MotionContactMLP(
+      config, mean, std, scale, loss_config=loss_config, joint_names=dataset.joint_names
+    )
+    if args.init_checkpoint:
+      initial = torch.load(args.init_checkpoint, map_location="cpu", weights_only=True)
+      # Preserve the exact clip split and ensure legacy index-based splits refer
+      # to the same motions. An unavailable old manifest is not silently guessed.
+      if "clip_names" in initial:
+        old_names = initial["clip_names"]
+      else:
+        old_metadata = json.loads(
+          (Path(initial["cache"]) / "metadata.json").read_text()
+        )
+        old_names = [c["name"] for c in old_metadata["specification"]["clips"]]
+      if "data_identity" in initial:
+        old_identity = initial["data_identity"]
+      else:
+        old_metadata = json.loads(
+          (Path(initial["cache"]) / "metadata.json").read_text()
+        )
+        old_identity = data_identity(old_metadata["specification"])
+      if old_identity != data_identity(dataset.specification):
+        parser.error(
+          "Initialization source features, commands or motion metadata differ"
+        )
+      if old_names != [c["name"] for c in dataset.clips]:
+        parser.error("Initialization requires the original ordered clip set")
+      expected = dataset.split(initial["split"]["seed"])
+      if any(
+        initial["split"][key] != expected[key]
+        for key in ("train", "validation", "test")
+      ):
+        parser.error(
+          "Initialization command-group split differs from the current cache"
+        )
+      initialize_from_payload(model, initial)
+      split = expected
   model = model.to(device)
   optimizer = torch.optim.AdamW(
     model.parameters(), lr=args.lr, weight_decay=args.weight_decay
@@ -202,6 +284,8 @@ def main():
     {
       "config": config.to_dict(),
       "settings": settings,
+      "loss_config": loss_config.to_dict(),
+      "phase_schema": PHASE_SCHEMA if config.phase_mode != "none" else None,
       "cache": str(args.cache.resolve()),
       "fingerprint": dataset.fingerprint,
       "device": device,
@@ -209,6 +293,7 @@ def main():
       "threads": args.threads,
       "joint_names": dataset.joint_names,
       "resumed_from": str(args.resume) if args.resume else None,
+      "initialized_from": str(args.init_checkpoint) if args.init_checkpoint else None,
       "label_semantics": "kinematic candidate contacts; standing target probability=1 and time=0",
       "tensorboard": args.tensorboard,
       "log_every": args.log_every,
@@ -228,8 +313,12 @@ def main():
 
   def payload():
     return {
-      "version": 1,
+      "version": 2,
       "config": config.to_dict(),
+      "loss_config": loss_config.to_dict(),
+      "phase_schema": PHASE_SCHEMA if config.phase_mode != "none" else None,
+      "clip_names": [c["name"] for c in dataset.clips],
+      "data_identity": data_identity(dataset.specification),
       "settings": settings,
       "model": model.state_dict(),
       "optimizer": optimizer.state_dict(),
@@ -305,6 +394,18 @@ def main():
         if not torch.isfinite(loss):
           raise FloatingPointError("Nonfinite loss; last checkpoint preserved")
         loss.backward()
+        if model.phase_head is not None:
+          terms["phase_head_grad_norm"] = torch.stack(
+            [
+              p.grad.detach().norm()
+              for p in model.phase_head.parameters()
+              if p.grad is not None
+            ]
+          ).norm()
+          if config.phase_mode == "conditioned":
+            terms["pose_phase_input_grad_norm"] = (
+              model.pose.weight.grad[:, config.hidden[-1] :].detach().norm()
+            )
         norm = torch.nn.utils.clip_grad_norm_(
           model.parameters(), 1.0, error_if_nonfinite=True
         )

@@ -35,7 +35,13 @@ def main():
     selected = [names.index(n) for n in preferred if n in names]
     if not selected:
       selected = list(range(min(6, len(names))))
-    fig, axes = plt.subplots(4, 2, figsize=(12, 11), constrained_layout=True)
+    has_phase = "pred_gait_phase_vec" in data
+    fig, axes = plt.subplots(
+      5 if has_phase else 4,
+      2,
+      figsize=(12, 14 if has_phase else 11),
+      constrained_layout=True,
+    )
     for ax, joint in zip(axes[:3].flat, selected):
       ax.plot(
         times, data["true_joint_pos"][i, :, joint], label="Reference", color="black"
@@ -50,6 +56,40 @@ def main():
         )
       ax.set(title=names[joint], xlabel="Future time (s)", ylabel="Joint angle (rad)")
       ax.grid(alpha=0.2)
+    if has_phase:
+      phase_times = np.r_[0.0, times]
+      for foot, ax in enumerate(axes[4]):
+        predicted = data["pred_gait_phase_vec"][i, :, foot]
+        target = data["true_gait_phase_vec"][i, :, foot]
+        valid = data["true_gait_phase_valid"][i, :, foot]
+        reference = np.arctan2(target[:, 0], target[:, 1]) / (2 * np.pi) % 1
+        inferred = np.arctan2(predicted[:, 0], predicted[:, 1]) / (2 * np.pi) % 1
+        ax.plot(
+          phase_times,
+          np.where(valid, reference, np.nan),
+          color="black",
+          label="Valid reference phase",
+        )
+        ax.plot(
+          phase_times,
+          inferred,
+          color="tab:blue",
+          label="Predicted angle (undefined at zero norm)",
+        )
+        ax.plot(
+          phase_times,
+          np.linalg.norm(predicted, axis=-1),
+          color="tab:orange",
+          ls="--",
+          label="Predicted vector norm",
+        )
+        ax.set(
+          title=f"{('Left', 'Right')[foot]} phase",
+          xlabel="Future time (s)",
+          ylabel="Cycles / norm",
+        )
+        ax.grid(alpha=0.2)
+      axes[4, 0].legend(fontsize=7)
     for foot, ax in enumerate(axes[3]):
       logits = data["pred_contact_logits"][i, :, foot]
       probability = 1 / (1 + np.exp(-np.clip(logits, -50, 50)))

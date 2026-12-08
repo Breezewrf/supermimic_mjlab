@@ -15,6 +15,8 @@ from pathlib import Path
 import numpy as np
 from tqdm import tqdm
 
+from .phase import PHASE_SCHEMA, phase_targets
+
 ROOT = Path(__file__).resolve().parents[3]
 CACHE_VERSION = 1
 
@@ -103,7 +105,14 @@ def event_targets(
 
 
 def prepare(
-  dataset, output, *, limit=None, resume=False, min_stride_s=0.3, max_stride_s=3.0
+  dataset,
+  output,
+  *,
+  limit=None,
+  resume=False,
+  min_stride_s=0.3,
+  max_stride_s=3.0,
+  with_phase=False,
 ):
   dataset, output = Path(dataset).resolve(), Path(output).resolve()
   manifest = json.loads((dataset / "manifest.json").read_text())
@@ -148,7 +157,7 @@ def prepare(
     )
     offset += entry["frames"]
   specification = {
-    "version": CACHE_VERSION,
+    "version": 2 if with_phase else CACHE_VERSION,
     "extraction_sha256": manifest["config_sha256"],
     "dataset": str(dataset),
     "joint_names": joint_names,
@@ -159,6 +168,8 @@ def prepare(
     "max_stride_s": max_stride_s,
     "clips": clips,
   }
+  if with_phase:
+    specification["phase_schema"] = PHASE_SCHEMA
   fingerprint = hashlib.sha256(
     json.dumps(specification, sort_keys=True).encode()
   ).hexdigest()
@@ -170,6 +181,8 @@ def prepare(
     "time_valid": bool,
     "standing": bool,
   }
+  if with_phase:
+    dtypes.update(gait_phase=np.float32, gait_phase_valid=bool)
   shapes = {key: (offset, 2) for key in dtypes}
   shapes["features"] = (offset, 2 * len(joint_names) + 10)
   shapes["standing"] = (offset,)
@@ -262,6 +275,7 @@ def prepare(
         & (np.linalg.norm(feature[:, 2 * j : 2 * j + 3], axis=-1) < 0.05)
         & (np.linalg.norm(feature[:, 2 * j + 3 : 2 * j + 6], axis=-1) < 0.1)
         & contact.all(axis=-1)
+        & (mask.all(axis=-1) if with_phase else True)
       )
       section = slice(clip["offset"], clip["offset"] + clip["frames"])
       arrays["features"][section] = feature
@@ -270,6 +284,21 @@ def prepare(
       arrays["next_frame"][section] = np.where(frames >= 0, frames + clip["offset"], -1)
       arrays["time_valid"][section] = time_mask
       arrays["standing"][section] = standing
+      if with_phase:
+        phase, phase_valid, phase_report = phase_targets(
+          contact,
+          source["event_frame"],
+          source["event_foot"],
+          source["event_kind"],
+          fps,
+          mask,
+          standing,
+          min_stride_s,
+          max_stride_s,
+        )
+        arrays["gait_phase"][section] = phase
+        arrays["gait_phase_valid"][section] = phase_valid
+        quality["phase"] = phase_report
     if (
       path.stat().st_size != clip["source_size"]
       or path.stat().st_mtime_ns != clip["source_mtime_ns"]
@@ -287,6 +316,10 @@ def prepare(
     array.flush()
   status["complete"] = True
   write_json(output / "metadata.json", status)
+  if with_phase:
+    from .phase import cache_report
+
+    cache_report(output)
   print(f"Prepared {len(clips)} clips / {offset} frames: {output}")
   return output
 
@@ -296,8 +329,11 @@ def main():
   parser.add_argument(
     "--dataset", type=Path, default=ROOT / "outputs/motionbrick_joint_states_combined"
   )
+  parser.add_argument("--output", type=Path)
   parser.add_argument(
-    "--output", type=Path, default=ROOT / "outputs/motion_prior/cache"
+    "--phase",
+    action="store_true",
+    help="Build td_linear_v1 phase labels in a separate cache",
   )
   parser.add_argument("--limit", type=int)
   parser.add_argument("--resume", action="store_true")
@@ -306,11 +342,16 @@ def main():
   args = parser.parse_args()
   prepare(
     args.dataset,
-    args.output,
+    args.output
+    or ROOT
+    / (
+      "outputs/motion_prior/cache_phase" if args.phase else "outputs/motion_prior/cache"
+    ),
     limit=args.limit,
     resume=args.resume,
     min_stride_s=args.min_stride_s,
     max_stride_s=args.max_stride_s,
+    with_phase=args.phase,
   )
 
 

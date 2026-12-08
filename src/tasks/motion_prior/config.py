@@ -13,8 +13,11 @@ class ModelConfig:
   spacing_s: float = 0.1
   hidden: tuple[int, ...] = (512, 256, 256)
   predict_velocity: bool = False
+  phase_mode: str = "none"
 
   def __post_init__(self):
+    if self.phase_mode not in ("none", "auxiliary", "conditioned"):
+      raise ValueError("Invalid phase mode")
     if (
       self.num_joints < 1 or self.history < 1 or not self.hidden or min(self.hidden) < 1
     ):
@@ -55,3 +58,39 @@ class ModelConfig:
   @classmethod
   def from_dict(cls, values):
     return cls(**(values | {"hidden": tuple(values["hidden"])}))
+
+
+@dataclass(frozen=True)
+class LossConfig:
+  short_horizon_s: float = 0.6
+  short_weight: float = 3.0
+  body_weights: tuple[float, float, float] | None = (0.6, 0.15, 0.25)
+  phase_weight: float = 0.1
+
+  def __post_init__(self):
+    if any(
+      not math.isfinite(x) or x <= 0 for x in (self.short_horizon_s, self.short_weight)
+    ):
+      raise ValueError("Short horizon and weight must be positive finite values")
+    if not math.isfinite(self.phase_weight) or self.phase_weight < 0:
+      raise ValueError("Phase weight must be finite and nonnegative")
+    if self.body_weights is not None and (
+      len(self.body_weights) != 3
+      or any(not math.isfinite(x) or x < 0 for x in self.body_weights)
+      or sum(self.body_weights) <= 0
+    ):
+      raise ValueError("Expected three nonnegative body weights with positive sum")
+
+  @classmethod
+  def legacy(cls):
+    return cls(short_weight=1, body_weights=None)
+
+  def to_dict(self):
+    return asdict(self)
+
+  @classmethod
+  def from_dict(cls, values):
+    values = dict(values)
+    if values.get("body_weights") is not None:
+      values["body_weights"] = tuple(values["body_weights"])
+    return cls(**values)

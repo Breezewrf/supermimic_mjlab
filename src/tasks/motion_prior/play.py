@@ -74,7 +74,7 @@ class PredictionWindow:
   def summary(self):
     error = np.abs(self.prediction["joint_pos"] - self.targets["joint_pos"])
     valid = self.targets["time_mask"]
-    return {
+    result = {
       "clip": self.clip["name"],
       "anchor_frame": self.frame,
       "anchor_time_s": self.frame / self.fps,
@@ -90,6 +90,23 @@ class PredictionWindow:
       "playback": "fixed-anchor kinematic preview; no physics stepping or recursive prediction",
       "interpolation": "linear joint interpolation between 0.1s predictions; initial q is the observed current pose",
     }
+    if "gait_phase_vec" in self.prediction:
+      vector = self.prediction["gait_phase_vec"][0]
+      angles = np.arctan2(vector[:, 0], vector[:, 1]) / (2 * np.pi) % 1
+      result["predicted_current_phase_vec"] = vector.tolist()
+      norms = np.linalg.norm(vector, axis=-1)
+      result["predicted_current_phase_norm"] = norms.tolist()
+      result["predicted_current_phase_cycles"] = [
+        float(a) if n > 1e-6 else None for a, n in zip(angles, norms)
+      ]
+      result["reference_current_phase_vec"] = self.targets["gait_phase_vec"][0].tolist()
+      result["reference_current_phase_valid"] = self.targets["gait_phase_valid"][
+        0
+      ].tolist()
+      result["reference_current_standing"] = self.targets["gait_phase_standing"][
+        0
+      ].tolist()
+    return result
 
   def save(self, path):
     path = Path(path)
@@ -105,6 +122,11 @@ class PredictionWindow:
       reference_contact_valid=self.contact_valid,
       future_times=self.future_times,
       **{f"sample_prediction_{key}": value for key, value in self.prediction.items()},
+      **{
+        f"sample_target_{key}": value
+        for key, value in self.targets.items()
+        if key.startswith("gait_phase")
+      },
     )
     write_json(path.with_suffix(".json"), self.summary())
 
@@ -260,7 +282,7 @@ def run_viewer(scene, get_window, frame, *, speed=0.5, loop=False, duration=None
         (
           mujoco.mjtFontScale.mjFONTSCALE_100.value,
           mujoco.mjtGridPos.mjGRID_TOPLEFT.value,
-          "Mode\nClip\nAnchor\nFuture\nCommand\nPose error\nReference next L/R\nMLP next L/R\nTarget probability\nControls",
+          "Mode\nClip\nAnchor\nFuture\nCommand\nPose error\nReference next L/R\nMLP next L/R\nTarget probability\nPhase at anchor\nControls",
           "KINEMATIC: grey=reference, blue=MLP; SHARED REFERENCE ROOT\n"
           + f"{window.clip['name']}\n{window.frame / window.fps:.2f}s\n{window.times[index]:.2f}/{window.horizon:.2f}s ({'PAUSED' if paused else 'PLAYING'}, {speed:g}x)\n"
           + f"{', '.join(f'{float(v):.2f}' for v in window.targets['command'])}\n"
@@ -268,6 +290,11 @@ def run_viewer(scene, get_window, frame, *, speed=0.5, loop=False, duration=None
           + f"{' / '.join(reference_time)} s from anchor\n"
           + f"{window.prediction['time'][0]:.3f} / {window.prediction['time'][1]:.3f} s from anchor\n"
           + f"{window.prediction['target_probability'][0]:.2f} / {window.prediction['target_probability'][1]:.2f}\n"
+          + (
+            f"MLP L/R={summary['predicted_current_phase_cycles']}; ref valid={summary['reference_current_phase_valid']}\n"
+            if "predicted_current_phase_cycles" in summary
+            else "disabled\n"
+          )
           + "Space pause | arrows step | R replay | N/P next/previous 2s anchor; dots green=contact, red=swing, grey=masked ref",
         )
       )

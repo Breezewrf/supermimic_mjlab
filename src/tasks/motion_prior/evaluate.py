@@ -12,19 +12,14 @@ import numpy as np
 import torch
 from torch.nn import functional as F
 
-from .config import ModelConfig
 from .data import MotionDataset
-from .model import MotionContactMLP
+from .model import model_from_payload, phase_loss_parts, pose_loss
 from .prepare import write_json
 
 
 def load_model(checkpoint, device="cpu"):
   payload = torch.load(checkpoint, map_location="cpu", weights_only=True)
-  if payload["version"] != 1:
-    raise ValueError("Unsupported checkpoint version")
-  model = MotionContactMLP(ModelConfig.from_dict(payload["config"]))
-  model.load_state_dict(payload["model"])
-  return model.to(device).eval(), payload
+  return model_from_payload(payload, device).eval(), payload
 
 
 @torch.no_grad()
@@ -61,6 +56,13 @@ def evaluate(
   clip_time = np.zeros(len(dataset.clips))
   clip_time_count = np.zeros(len(dataset.clips), dtype=np.int64)
   examples = []
+  phase_numerator = phase_denominator = 0.0
+  phase_angle = np.zeros((cfg.future_steps + 1, 2))
+  phase_count = np.zeros_like(phase_angle)
+  phase_static_norm = phase_static_count = phase_slots = phase_valid_slots = 0.0
+  consistency_sum = consistency_count = 0.0
+  ablation = {"zero": [0.0, 0.0], "shuffle": [0.0, 0.0]}
+  transition = np.zeros(3, dtype=np.int64)
   chosen = set(np.linspace(0, len(anchors) - 1, min(8, len(anchors)), dtype=int))
   for start in range(0, len(anchors), batch_size):
     batch = dataset.batch(anchors[start : start + batch_size], device)
@@ -79,14 +81,68 @@ def evaluate(
     np.add.at(
       clip_copy, batch_clips, copy_difference.abs().mean(dim=(1, 2)).cpu().numpy()
     )
-    sums["pose"] += float(
-      F.huber_loss(
-        difference / model.feature_std[: cfg.num_joints],
-        torch.zeros_like(difference),
-        reduction="sum",
+    sums["pose"] += float(pose_loss(model, difference)) * len(batch["history"])
+    counts["pose"] += len(batch["history"])
+    if cfg.phase_mode != "none":
+      numerator, denominator = phase_loss_parts(model, pred, batch)
+      phase_numerator += float(numerator)
+      phase_denominator += float(denominator)
+      vector = pred["gait_phase_vec"]
+      target_vector = batch["gait_phase_vec"]
+      angle = torch.atan2(vector[..., 0], vector[..., 1])
+      target_angle = torch.atan2(target_vector[..., 0], target_vector[..., 1])
+      circular = (
+        (angle - target_angle + torch.pi) % (2 * torch.pi) - torch.pi
+      ).abs() / (2 * torch.pi)
+      valid = batch["gait_phase_valid"]
+      phase_angle += (circular * valid).sum(0).cpu().numpy()
+      phase_count += valid.sum(0).cpu().numpy()
+      phase_static_norm += float(
+        (vector.norm(dim=-1) * batch["gait_phase_standing"]).sum()
       )
-    )
-    counts["pose"] += difference.numel()
+      phase_static_count += int(batch["gait_phase_standing"].sum())
+      phase_slots += valid.numel()
+      phase_valid_slots += int(valid.sum())
+      # Same absolute future time from adjacent 0.1-second anchor windows.
+      selected = (
+        anchors[start : start + batch_size] + cfg.spacing_frames
+        <= dataset.ends[batch_clips]
+      )
+      if selected.any():
+        other = dataset.batch(
+          anchors[start : start + batch_size][selected] + cfg.spacing_frames, device
+        )
+        next_vector = model(other["history"], other["command"])["gait_phase_vec"][
+          :, :-1
+        ]
+        keep = batch["gait_phase_mask"][selected, 1:] & other["gait_phase_mask"][:, :-1]
+        consistency_sum += float(
+          ((vector[selected, 1:] - next_vector).square().mean(-1) * keep).sum()
+        )
+        consistency_count += int(keep.sum())
+      for name, replacement in (
+        ("zero", torch.zeros_like(vector)),
+        ("shuffle", vector.roll(1, 0)),
+      ):
+        alternate = model(
+          batch["history"], batch["command"], phase_override=replacement
+        )["joint_pos"]
+        ablation[name][0] += float((alternate - pred["joint_pos"]).abs().sum())
+        ablation[name][1] += float((alternate - batch["joint_pos"]).abs().sum())
+      target_transition = batch["contact"][:, 1:] - batch["contact"][:, :-1]
+      predicted_contact = (pred["contact_logits"] >= 0).float()
+      predicted_transition = predicted_contact[:, 1:] - predicted_contact[:, :-1]
+      keep = batch["contact_mask"][:, 1:] & batch["contact_mask"][:, :-1]
+      match = (
+        (target_transition == predicted_transition) & (target_transition != 0) & keep
+      )
+      transition += np.array(
+        [
+          int(match.sum()),
+          int(((predicted_transition != 0) & keep & ~match).sum()),
+          int(((target_transition != 0) & keep & ~match).sum()),
+        ]
+      )
     for name, logits, target, mask in (
       ("contact", pred["contact_logits"], batch["contact"], batch["contact_mask"]),
       (
@@ -163,6 +219,14 @@ def evaluate(
           example[f"true_{key}"] = batch[key][keep].cpu().numpy()
       for key, value in pred.items():
         example[f"pred_{key}"] = value[keep].cpu().numpy()
+      if cfg.phase_mode != "none":
+        for key in (
+          "gait_phase_vec",
+          "gait_phase_mask",
+          "gait_phase_valid",
+          "gait_phase_standing",
+        ):
+          example["true_" + key] = batch[key][keep].cpu().numpy()
       examples.append(example)
   count = len(anchors)
   mae = abs_error / count
@@ -237,6 +301,55 @@ def evaluate(
   }
   if cfg.predict_velocity:
     metrics["velocity_mae_rad_s"] = qd_error / counts["velocity"]
+  short = model.future_times.cpu().numpy() <= model.loss_config.short_horizon_s + 1e-6
+  metrics["pose_short_mae_rad"] = float(mae[short].mean()) if short.any() else None
+  metrics["pose_short_mae_groups_rad"] = {
+    name: float(mae[short][:, indices].mean())
+    for name, indices in groups.items()
+    if indices and short.any()
+  }
+  if cfg.phase_mode != "none":
+    phase_loss = phase_numerator / max(phase_denominator, 1e-8)
+    metrics["losses"]["phase"] = phase_loss
+    metrics["selection_score"] += model.loss_config.phase_weight * phase_loss
+    per_horizon = [
+      float(a.sum() / c.sum()) if c.sum() else None
+      for a, c in zip(phase_angle, phase_count)
+    ]
+    metrics["phase"] = {
+      "circular_mae_cycles": float(phase_angle.sum() / phase_count.sum())
+      if phase_count.sum()
+      else None,
+      "current_mae_cycles": per_horizon[0],
+      "valid_fraction": phase_valid_slots / phase_slots,
+      "standing_vector_norm": phase_static_norm / phase_static_count
+      if phase_static_count
+      else None,
+      "adjacent_window_vector_mse": consistency_sum / consistency_count
+      if consistency_count
+      else None,
+    }
+    metrics["phase_mae_per_horizon_cycles"] = per_horizon
+    metrics["phase_mae_per_foot_cycles"] = [
+      float(phase_angle[:, i].sum() / phase_count[:, i].sum())
+      if phase_count[:, i].sum()
+      else None
+      for i in range(2)
+    ]
+    metrics["phase_ablation"] = {
+      name: {
+        "prediction_change_rad": values[0]
+        / (count * cfg.future_steps * cfg.num_joints),
+        "pose_mae_rad": values[1] / (count * cfg.future_steps * cfg.num_joints),
+      }
+      for name, values in ablation.items()
+    }
+    tp, fp, fn = transition.tolist()
+    metrics["contact_transition_0p1s"] = {
+      "precision": tp / max(tp + fp, 1),
+      "recall": tp / max(tp + fn, 1),
+      "f1": 2 * tp / max(2 * tp + fp + fn, 1),
+    }
   if predictions is not None:
     arrays = {
       key: np.concatenate([example[key] for example in examples]) for key in examples[0]

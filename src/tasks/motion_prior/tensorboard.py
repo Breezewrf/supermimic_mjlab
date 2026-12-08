@@ -40,6 +40,16 @@ def scalar_metrics(prefix, metrics, config, joint_names):
   for side, value in zip(("left", "right"), metrics.get("time_mae_per_foot_ms", [])):
     if value is not None:
       result[f"{prefix}/time/{side}_mae_ms"] = value
+  for i, value in enumerate(metrics.get("phase_mae_per_horizon_cycles", [])):
+    if value is not None:
+      result[f"{prefix}/phase/horizon/{i * config['spacing_s']:.3f}s/mae_cycles"] = (
+        value
+      )
+  for side, value in zip(
+    ("left", "right"), metrics.get("phase_mae_per_foot_cycles", [])
+  ):
+    if value is not None:
+      result[f"{prefix}/phase/{side}_mae_cycles"] = value
   return result
 
 

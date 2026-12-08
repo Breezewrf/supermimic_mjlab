@@ -41,6 +41,95 @@ root_body_angular_velocity[3], body_gravity[3], root_height[1]
 
 没有事件的 time 数值仅作为占位；应同时读取 target_probability，不能将占位 0 当作触地。
 
+## Phase 条件化版本
+
+此版本保留 10 帧历史与期望 command 输入，只加入时间/身体部位加权和 phase；不增加
+FK、姿态差分或新的 velocity 奖励。`--predict-velocity` 仍默认关闭。
+
+同脚相邻触地定义 `phase=(t-TD)/(next_TD-TD)`，离地对应实际支撑比例，不固定为 0.5；
+左右脚独立，不固定周期为 0.6 秒。只接受恰有一个离地事件、周期 0.3～3.0 秒且事件可靠的
+区间，不跨异常事件拼接周期。边界和异常区间不监督 phase；区间内保留质量/穿地 mask。
+移动帧目标为 `[sin(2*pi*phase),cos(2*pi*phase)]`，确认静止目标为 `[0,0]`，移动但标签
+无效的帧关闭监督。零向量没有相位角，应同时查看向量范数；标签仍是运动学候选值。
+
+模型模式通过 `--phase-mode none|auxiliary|conditioned` 选择，默认 `none`：
+
+- `none` 保留旧网络。
+- `auxiliary` 增加 phase 监督头，姿态/接触头只读取原特征 h。
+- `conditioned` 的姿态/接触头读取 h 与预测 phase，训练和推理都不输入真实 phase。
+
+Phase head 为 `hidden → 128 → 84`，默认输出 `gait_phase_vec[B,21,2,2]`，覆盖当前及未来
+0.1～2.0 秒。默认 h 为 256 维，conditioned 的姿态/接触头输入为 340 维；触地时间和目标
+存在概率头保持读取 h。姿态/接触损失允许经过 phase 分支反传。在线无需额外接触输入或时钟。
+
+新训练默认 locomotion 损失：前 0.6 秒权重 3，其余权重 1，按权重和归一化；腿/腰/臂
+先组内平均，再以 0.6/0.15/0.25 组合。原接触、时间、目标概率损失仍分别乘 0.5/0.5/0.1。
+Phase 向量 MSE 默认乘 0.1，当前时刻权重 1，其余沿用时间权重。
+`--loss-preset legacy` 恢复原均匀姿态损失，`--phase-weight` 设置 phase 系数。
+`--loss-config PATH` 支持 LossConfig JSON，例如：
+
+```json
+{"short_horizon_s": 0.6, "short_weight": 3.0, "body_weights": [0.6, 0.15, 0.25], "phase_weight": 0.1}
+```
+
+### 数据与标签检查
+
+Phase 使用独立缓存 schema 2，原缓存不覆盖：
+
+```bash
+.venv/bin/python -m src.tasks.motion_prior.prepare --phase
+.venv/bin/python -m src.tasks.motion_prior.phase \
+  --cache outputs/motion_prior/cache_phase --plot
+```
+
+新增 `gait_phase.npy[T,2]`、`gait_phase_valid.npy[T,2]`。`diagnostics/phase_report.json`
+记录各 command 的覆盖率、周期接受/拒绝原因及周期/支撑比例统计，`--plot` 保存接触/phase
+对照图。可先用 `prepare --phase --limit 16 --output 独立目录` 检查小样本；为确保静止
+片段入选，数量可能略超 16 段。
+
+### 初始化与训练
+
+```bash
+.venv/bin/python -m src.tasks.motion_prior.train \
+  --cache outputs/motion_prior/cache_phase \
+  --output outputs/motion_prior/phase_conditioned \
+  --phase-mode conditioned --phase-weight 0.1 \
+  --init-checkpoint outputs/motion_prior/train_100k/best.pt \
+  --epochs 10 --batch-size 4096 --eval-every-epochs 1 --device cuda:0
+```
+
+初始化拷贝主干、归一化和已有输出头；扩展的姿态/接触头新增 phase 列置零，初始姿态
+预测保持原函数；phase head 新初始化。优化器与预算重建。初始化要求同源数据、有序 clip
+集、command 分组划分、关节顺序、主干和时间网格一致；旧 checkpoint 缺少内嵌数据身份时，
+需要其 `cache/metadata.json` 可读。不允许把子集缓存当作原全量缓存迁移。
+
+完整续训使用 `--resume`，自动恢复 phase 模式和损失配置，结构/目标不允许静默变化；已有
+优化器与预算参数规则不变。新 checkpoint 使用 version 2，保存 loss_config、phase_schema、
+数据身份，加载器同时支持旧 version 1。旧 checkpoint 缺少 loss_config 时按原损失恢复。
+
+对照实验保持初始化、划分、损失、采样量一致，只改变 `none/auxiliary/conditioned` 和输出目录。
+
+### 评估、回放与 velocity 集成
+
+```bash
+.venv/bin/python -m src.tasks.motion_prior.evaluate \
+  --checkpoint outputs/motion_prior/phase_conditioned/best.pt \
+  --cache outputs/motion_prior/cache_phase --split test
+.venv/bin/python -m src.tasks.motion_prior.visualize \
+  --predictions outputs/motion_prior/phase_conditioned/evaluation_test/predictions.npz
+```
+
+新增指标包括短期/分组姿态误差、phase 圆周误差（cycles，0.01 对应 3.6 度）、左右脚和各
+时刻误差、静止向量范数、有效覆盖率、相邻窗口对齐时刻的向量 MSE，以及 0.1 秒网格接触
+切换 F1。跨窗口一致性仅评估，不加入损失。评估还置零 phase、在 batch 内循环错配 phase，
+报告姿态预测变化和 MAE，用于判断是否依赖 phase；这不是有真值的反事实动作评估。
+`selection_score` 使用保存的实际损失配置，仅用于相同配置内选 best，不跨损失配置排名。
+训练日志增加 phase head 总梯度范数、姿态头 phase 输入列梯度范数，不是独立损失梯度分解。
+
+训练、评估、回放和 velocity prior 加载共用模型构造入口。新 prior 可直接传入 velocity 的
+`--motion-prior-checkpoint`，内部预测 phase 后返回前六组姿态；部署 Actor 和现有奖励调度
+不变。Velocity 运行组件中的 `phase` 是目标执行步数，与 `gait_phase_vec` 不同。
+
 ## 一、准备全量缓存
 
 从仓库根目录执行：
@@ -114,7 +203,7 @@ epoch 模式默认每 1 epoch 验证；旧 step 模式默认每 500 步验证。
 采样先均匀选训练 clip，再均匀选有完整历史和未来的当前帧；约 5% 的采样槽位
 额外从零指令片段抽取。历史不越过 clip 起点，未来 2 秒不越过终点。
 
-损失为：
+旧版及 `--loss-preset legacy`（phase 关闭）的损失为；新版默认加权定义见前面的 Phase 章节：
 
 ```text
 L = pose_Huber

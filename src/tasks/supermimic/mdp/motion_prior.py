@@ -7,7 +7,8 @@ import torch
 from torch.nn import functional as F
 
 from ...motion_prior.config import ModelConfig
-from ...motion_prior.model import MotionContactMLP
+from ...motion_prior.model import model_from_payload
+from ...motion_prior.phase import PHASE_SCHEMA
 from ..config.morphology import state_layout
 from .state import quat_inverse_apply, yaw_quat
 
@@ -34,7 +35,7 @@ class MotionPriorReward:
   """Targets are detached; only the physical pose error carries policy gradients."""
 
   def __init__(self, payload, joint_names, device="cpu", weight=0.1):
-    if payload.get("version") != 1:
+    if payload.get("version") not in (1, 2):
       raise ValueError("Unsupported motion prior version")
     cfg = ModelConfig.from_dict(payload["config"])
     if (
@@ -47,8 +48,7 @@ class MotionPriorReward:
       raise ValueError(
         "Motion prior requires matching joints, 10 frames, 50 Hz and 0.1 s targets"
       )
-    self.model = MotionContactMLP(cfg).to(device)
-    self.model.load_state_dict(payload["model"])
+    self.model = model_from_payload(payload, device)
     self.model.eval().requires_grad_(False)
     if not all(torch.isfinite(x).all() for x in self.model.state_dict().values()):
       raise ValueError("Nonfinite motion prior checkpoint")
@@ -76,8 +76,10 @@ class MotionPriorReward:
 
   def checkpoint(self):
     return {
-      "version": 1,
+      "version": 2,
       "config": self.model.config.to_dict(),
+      "loss_config": self.model.loss_config.to_dict(),
+      "phase_schema": PHASE_SCHEMA if self.model.config.phase_mode != "none" else None,
       "joint_names": self.joint_names,
       "source": self.source,
       "model": {

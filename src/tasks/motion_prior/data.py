@@ -9,6 +9,20 @@ import numpy as np
 import torch
 
 from .config import ModelConfig
+from .phase import PHASE_SCHEMA
+
+
+def data_identity(specification):
+  """Stable source identity across legacy/phase cache schema upgrades."""
+  return {
+    key: specification[key]
+    for key in ("extraction_sha256", "joint_names", "fps", "features", "ground_z")
+  } | {
+    "clips": [
+      {key: c[key] for key in ("name", "frames", "command")}
+      for c in specification["clips"]
+    ]
+  }
 
 
 class MotionDataset:
@@ -37,6 +51,13 @@ class MotionDataset:
         "standing",
       )
     }
+    if config.phase_mode != "none":
+      if self.specification.get("phase_schema") != PHASE_SCHEMA:
+        raise ValueError("Phase model requires a --phase cache (td_linear_v1)")
+      for key in ("gait_phase", "gait_phase_valid"):
+        self.arrays[key] = np.load(
+          self.path / f"{key}.npy", mmap_mode="r", allow_pickle=False
+        )
     self.offsets = np.array([c["offset"] for c in self.clips], dtype=np.int64)
     self.stops = self.offsets + np.array([c["frames"] for c in self.clips])
     self.starts = self.offsets + config.history - 1
@@ -136,6 +157,18 @@ class MotionDataset:
       "time_mask": valid & presence,
       "standing": standing,
     }
+    if cfg.phase_mode != "none":
+      indices = np.concatenate((anchors[:, None], future_ids), axis=1)
+      angle = 2 * np.pi * arrays["gait_phase"][indices]
+      valid = arrays["gait_phase_valid"][indices]
+      static = np.broadcast_to(arrays["standing"][indices][..., None], valid.shape)
+      vectors = np.stack((np.sin(angle), np.cos(angle)), axis=-1)
+      values.update(
+        gait_phase_vec=np.where(valid[..., None], vectors, 0).astype(np.float32),
+        gait_phase_mask=valid | static,
+        gait_phase_valid=valid,
+        gait_phase_standing=static,
+      )
     return {
       key: torch.from_numpy(np.ascontiguousarray(value)).to(device)
       for key, value in values.items()
