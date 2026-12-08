@@ -20,6 +20,9 @@ Options:
   --iterations N                             (default: 5000)
   --curriculum-steps N                        (default: VelocityConfig)
   --checkpoint-interval N                    (default: 1000)
+  --variable-posture-table PATH              (optional; enables variable_posture)
+  --variable-posture-weight VALUE            (default: 1.0 when table is set)
+  --variable-posture-min-std VALUE           (default: 0.05 rad)
   --dry-run                                  Show configuration without training
 EOF
 }
@@ -34,10 +37,13 @@ dry_run=false
 iterations=5000
 curriculum_steps=
 checkpoint_interval=1000
+variable_posture_table=
+variable_posture_weight=
+variable_posture_min_std=
 positional=()
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --stand-still-reference|--stand-still-weight|--self-collision-weight|--actor-checkpoint|--world-checkpoint|--iterations|--curriculum-steps|--checkpoint-interval)
+    --stand-still-reference|--stand-still-weight|--self-collision-weight|--actor-checkpoint|--world-checkpoint|--iterations|--curriculum-steps|--checkpoint-interval|--variable-posture-table|--variable-posture-weight|--variable-posture-min-std)
       if [[ $# -lt 2 || -z "$2" ]]; then echo "Missing value for $1" >&2; exit 2; fi
       case "$1" in
         --stand-still-reference) reference=$2 ;;
@@ -48,6 +54,9 @@ while [[ $# -gt 0 ]]; do
         --iterations) iterations=$2 ;;
         --curriculum-steps) curriculum_steps=$2 ;;
         --checkpoint-interval) checkpoint_interval=$2 ;;
+        --variable-posture-table) variable_posture_table=$2 ;;
+        --variable-posture-weight) variable_posture_weight=$2 ;;
+        --variable-posture-min-std) variable_posture_min_std=$2 ;;
       esac
       shift 2 ;;
     --self-collisions) collision=--self-collisions; collision_name=on; shift ;;
@@ -106,7 +115,17 @@ case "$dataset" in
 esac
 actor_checkpoint=${actor_checkpoint:-$pretrained/policy_best.pt}
 world_checkpoint=${world_checkpoint:-$pretrained/world_model_best.pt}
+if [[ -n "$variable_posture_table" ]]; then
+  variable_posture_weight=${variable_posture_weight:-1.0}
+  variable_posture_min_std=${variable_posture_min_std:-0.05}
+elif [[ -n "$variable_posture_weight" || -n "$variable_posture_min_std" ]]; then
+  echo "--variable-posture-weight and --variable-posture-min-std require --variable-posture-table" >&2
+  exit 2
+fi
 output="${output}_stand-${reference}-w${stand_weight}_collision-${collision_name}-w${collision_weight}"
+if [[ -n "$variable_posture_table" ]]; then
+  output="${output}_vp-w${variable_posture_weight}"
+fi
 output=${positional[3]:-$output}
 
 if [[ ! -x .venv/bin/python ]]; then
@@ -114,7 +133,7 @@ if [[ ! -x .venv/bin/python ]]; then
   exit 1
 fi
 
-curriculum_steps=$(.venv/bin/python -B - "$stand_weight" "$collision_weight" "$mode" "$collision_name" "$world_checkpoint" "$dry_run" "$iterations" "$curriculum_steps" "$checkpoint_interval" <<'CHECK'
+curriculum_steps=$(.venv/bin/python -B - "$stand_weight" "$collision_weight" "$mode" "$collision_name" "$world_checkpoint" "$dry_run" "$iterations" "$curriculum_steps" "$checkpoint_interval" "$variable_posture_table" "$variable_posture_weight" "$variable_posture_min_std" <<'CHECK'
 import math
 import sys
 from pathlib import Path
@@ -131,6 +150,19 @@ curriculum = sys.argv[8] or str(VelocityConfig().curriculum_steps)
 for label, value, minimum in (("iterations", sys.argv[7], 1), ("curriculum_steps", curriculum, 0), ("checkpoint_interval", sys.argv[9], 1)):
     if not value.isdecimal() or int(value) < minimum:
         raise SystemExit(f"Invalid {label}: {value}")
+vp_table, vp_weight, vp_min_std = sys.argv[10:13]
+if vp_table:
+    try:
+        w = float(vp_weight)
+        s = float(vp_min_std)
+    except ValueError as exc:
+        raise SystemExit(f"Invalid variable_posture parameters: {exc}")
+    if not math.isfinite(w) or w < 0:
+        raise SystemExit(f"variable_posture weight must be finite and nonnegative: {vp_weight}")
+    if not math.isfinite(s) or s <= 0:
+        raise SystemExit(f"variable_posture min_std must be positive and finite: {vp_min_std}")
+    if dry != "true" and not Path(vp_table).is_file():
+        raise SystemExit(f"Variable posture table not found: {vp_table}")
 print(int(curriculum))
 if mode == "frozen" and collision == "on" and dry != "true":
     import torch
@@ -207,7 +239,19 @@ command=(.venv/bin/python scripts/train_velocity.py \
   --initial-evaluation-steps "$initial_evaluation_steps" \
   --no-compile --checkpoint-interval "$checkpoint_interval" --output "$output" --tensorboard
 )
+if [[ -n "$variable_posture_table" ]]; then
+  command+=(
+    --variable-posture-table "$variable_posture_table"
+    --variable-posture-weight "$variable_posture_weight"
+    --variable-posture-min-std "$variable_posture_min_std"
+  )
+fi
 printf 'Stand-still: reference=%s weight=%s | Self-collisions: %s weight=%s | World: %s\n' "$reference" "$stand_weight" "$collision_name" "$collision_weight" "$mode"
+if [[ -n "$variable_posture_table" ]]; then
+  printf 'Variable-posture: ON table=%s weight=%s min_std=%s\n' "$variable_posture_table" "$variable_posture_weight" "$variable_posture_min_std"
+else
+  printf 'Variable-posture: OFF\n'
+fi
 printf 'Schedule: iterations=%s curriculum_steps=%s checkpoint_interval=%s\n' "$iterations" "$curriculum_steps" "$checkpoint_interval"
 printf 'Output: %s\n' "$output"
 if [[ "$dry_run" == true ]]; then
