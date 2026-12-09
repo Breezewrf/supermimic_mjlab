@@ -105,11 +105,29 @@ def world_model_loss(
       .sum()
       / batch_size
     )
-  parts = {"state": state, "termination": termination, "collision": collision}
+  foot_contact = state.new_zeros(())
+  if "foot_contact_logit" in prediction:
+    foot_contact = (
+      F.binary_cross_entropy_with_logits(
+        prediction["foot_contact_logit"],
+        batch["foot_contact"],
+        reduction="none",
+      )
+      .mean(-1)
+      .mul(mask)
+      .sum()
+      / batch_size
+    )
+  parts = {
+    "state": state,
+    "termination": termination,
+    "collision": collision,
+    "foot_contact": foot_contact,
+  }
   if "clean_observation" not in prediction:
     if analytic_losses:
       raise ValueError("Full heads are required for analytic_losses=True")
-    return state + termination + collision, parts
+    return state + termination + collision + foot_contact, parts
   n = state_layout(predicted).num_joints
   observation_error = torch.where(
     mask[..., None],

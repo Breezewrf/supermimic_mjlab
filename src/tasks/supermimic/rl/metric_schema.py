@@ -24,6 +24,7 @@ VELOCITY_REWARDS = (
   "stand_still",
   "self_collisions",
   "variable_posture",
+  "feet_gait",
 )
 MOTION_ERRORS = {
   "body_position_error": "body_position_m",
@@ -42,6 +43,7 @@ UPDATE_METRICS = {
   "wm_state": "loss/world_model/state",
   "wm_termination": "loss/world_model/termination",
   "wm_collision": "loss/world_model/self_collision",
+  "wm_foot_contact": "loss/world_model/foot_contact",
   "wm_observation": "error/world_model/observation_prediction",
   "wm_reward": "error/world_model/reward_prediction",
   "wm_gradient_norm": "gradient/world_model/preclip_norm",
@@ -124,7 +126,7 @@ def classified_metrics(record, *, include_collection=None):
     if all(
       term in values
       for term in terms
-      if term not in ("self_collisions", "variable_posture")
+      if term not in ("self_collisions", "variable_posture", "feet_gait")
     ):
       result[f"reward/{task}/total_per_step"] = sum(values.values())
     for key, label in errors.items():

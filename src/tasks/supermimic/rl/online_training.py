@@ -155,6 +155,7 @@ class OnlineTrainer:
       world_model_normalization=config.world_model_normalization,
       motion_anchor_ori_b=config.motion_anchor_ori_b,
       self_collisions=config.self_collisions,
+      foot_contacts=config.foot_contacts,
     ).to(self.device)
     self.actor = MotionActor(
       metadata["default_q"],

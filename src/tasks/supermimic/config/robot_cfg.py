@@ -14,6 +14,8 @@ from .morphology import robot_layout
 
 G1_XML = Path(__file__).resolve().parents[3] / "assets/robots/g1/g1_29dof_rev_1_0.xml"
 FOOT_COLLISION_EXPR = r"^(left|right)_foot[1-4]_collision$"
+FOOT_CONTACT_BODY_EXPR = r"^(left_ankle_roll_link|right_ankle_roll_link)$"
+FOOT_CONTACT_FORCE_THRESHOLD = 5.0
 SELF_COLLISION_FORCE_THRESHOLD = 10.0
 COLLISION_SUBSTEPS = 4
 

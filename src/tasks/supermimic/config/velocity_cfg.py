@@ -40,6 +40,8 @@ class VelocityConfig:
   warmup_updates: int = 500
   variable_posture_weight: float = 0.0
   variable_posture_min_std: float = 0.05
+  feet_gait_weight: float = 0.0
+  gait_phase_offset: tuple[float, float] = (0.0, 0.5)
 
   def __post_init__(self):
     if self.stand_still_reference not in ("motionbrick", "unitree"):
@@ -79,11 +81,17 @@ class VelocityConfig:
         self.tracking_vertical_weight,
         self.tracking_angular_xy_weight,
         self.variable_posture_weight,
+        self.feet_gait_weight,
       )
     ):
       raise ValueError(
         "Command deadband and tracking weights must be finite and nonnegative"
       )
+    if len(self.gait_phase_offset) != 2 or any(
+      not math.isfinite(value) or not 0 <= value < 1
+      for value in self.gait_phase_offset
+    ):
+      raise ValueError("gait_phase_offset must contain two finite values in [0, 1)")
     if (
       not math.isfinite(self.variable_posture_min_std)
       or self.variable_posture_min_std <= 0

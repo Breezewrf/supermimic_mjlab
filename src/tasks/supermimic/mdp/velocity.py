@@ -8,6 +8,7 @@ from torch import Tensor
 from ..config.morphology import state_layout
 from ..config.task_cfg import MOTION_ANCHOR_INDEX, STEP_DT
 from ..config.velocity_cfg import VelocityConfig
+from .gait_phase import GaitPhaseTable
 from .state import quat_apply, quat_inverse_apply, yaw_quat
 from .variable_posture import VariablePostureTable
 
@@ -69,6 +70,9 @@ def velocity_reward(
   cfg: VelocityConfig,
   self_collision_cost: Tensor | None = None,
   variable_posture: VariablePostureTable | None = None,
+  gait_phase_table: GaitPhaseTable | None = None,
+  gait_phase: Tensor | None = None,
+  foot_contact: Tensor | None = None,
 ) -> tuple[Tensor, dict[str, Tensor]]:
   standing_q = default_q
   if cfg.stand_still_reference == "motionbrick":
@@ -120,6 +124,19 @@ def velocity_reward(
   if variable_posture is not None and cfg.variable_posture_weight > 0:
     terms["variable_posture"] = cfg.variable_posture_weight * variable_posture.reward(
       q, command, min_std=cfg.variable_posture_min_std
+    )
+  if (
+    gait_phase_table is not None
+    and gait_phase is not None
+    and foot_contact is not None
+    and cfg.feet_gait_weight > 0
+  ):
+    terms["feet_gait"] = cfg.feet_gait_weight * gait_phase_table.feet_gait_reward(
+      foot_contact,
+      gait_phase,
+      command,
+      cfg,
+      offset=cfg.gait_phase_offset,
     )
   terms = {key: value * STEP_DT for key, value in terms.items()}
   return torch.stack(list(terms.values())).sum(0), terms | {

@@ -82,7 +82,8 @@ def evaluate_velocity(
     error_sum = torch.zeros_like(cmd)
     change = torch.zeros(env.num_envs, device=env.device)
     for step in range(steps):
-      action = actor(env.history.data, cmd)
+      inputs = env.policy_input()
+      action = actor(inputs["history"], cmd, inputs.get("phase"))
       _, _, _, _, extras = env.step(action)
       transition = extras["velocity_transition"]
       fallen |= extras["metrics"]["velocity/physical_failure"]

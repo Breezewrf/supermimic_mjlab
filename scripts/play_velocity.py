@@ -74,6 +74,7 @@ def main():
       ),
       VelocityConfig(**saved["velocity_config"]),
       args.device,
+      gait_phase_table=getattr(actor, "gait_phase_table", None),
     )
     validate_environment(env, saved)
     command = torch.tensor(args.command, device=args.device)
@@ -124,7 +125,8 @@ def main():
         command = command.clamp(limits[:, 0], limits[:, 1])
         env.set_command(command)
         print("command", command.tolist(), flush=True)
-      action = actor(env.history.data, env.command_state["command"])
+      inputs = env.policy_input()
+      action = actor(inputs["history"], inputs["command"], inputs.get("phase"))
       if mouse is not None:
         with viewer.lock():
           mouse.apply(viewer.perturb)

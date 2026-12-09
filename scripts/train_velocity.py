@@ -22,6 +22,7 @@ from src.tasks.supermimic.config.rl_cfg import OnlineConfig
 from src.tasks.supermimic.config.task_cfg import FoundationConfig
 from src.tasks.supermimic.config.velocity_cfg import VelocityConfig
 from src.tasks.supermimic.data.world_model_data import file_sha256
+from src.tasks.supermimic.mdp.gait_phase import GaitPhaseTable
 from src.tasks.supermimic.mdp.variable_posture import VariablePostureTable
 from src.tasks.supermimic.models.kinematics import robot_metadata
 from src.tasks.supermimic.rl.checkpoints import save_checkpoint, training_config
@@ -170,6 +171,16 @@ def parser():
     type=float,
     help="Minimum per-joint std floor in rad for variable_posture (default: 0.05)",
   )
+  p.add_argument(
+    "--gait-phase-table",
+    type=Path,
+    help="Extracted MotionBrick (vx, vy, wz) -> (period, stance_ratio) .pt gait table",
+  )
+  p.add_argument(
+    "--feet-gait-weight",
+    type=float,
+    help="Nonnegative feet_gait reward weight (default: 0.5 when gait table is set, else 0.0)",
+  )
   return p
 
 
@@ -246,6 +257,13 @@ def main():
       and args.variable_posture_min_std != velocity.variable_posture_min_std
     ):
       argument_parser.error("Resume requires the saved variable_posture_min_std")
+    if args.gait_phase_table is not None:
+      argument_parser.error("--resume restores the embedded gait phase table")
+    if (
+      args.feet_gait_weight is not None
+      and args.feet_gait_weight != velocity.feet_gait_weight
+    ):
+      argument_parser.error("Resume requires the saved feet_gait_weight")
     stage = saved["stage"]
     freeze_world_model = saved.get("freeze_world_model", False)
     if args.stage is not None and args.stage != stage:
@@ -271,6 +289,7 @@ def main():
       critic_input_normalization=True,
       world_model_normalization=True,
       self_collisions=True if args.self_collisions is None else args.self_collisions,
+      foot_contacts=args.gait_phase_table is not None,
     )
     if not args.from_scratch:
       actor_saved = torch.load(
@@ -317,6 +336,8 @@ def main():
       settings.setdefault("stand_still_reference", "motionbrick")
       if args.variable_posture_table is not None:
         settings.setdefault("variable_posture_weight", 1.0)
+      if args.gait_phase_table is not None:
+        settings.setdefault("feet_gait_weight", 0.5)
       for key in (
         "warmup_updates",
         "curriculum_steps",
@@ -325,6 +346,7 @@ def main():
         "stand_still_reference",
         "variable_posture_weight",
         "variable_posture_min_std",
+        "feet_gait_weight",
       ):
         if getattr(args, key) is not None:
           settings[key] = getattr(args, key)
@@ -333,10 +355,24 @@ def main():
         raise ValueError(
           "--variable-posture-weight > 0 requires --variable-posture-table"
         )
+      if velocity.feet_gait_weight > 0 and args.gait_phase_table is None:
+        raise ValueError("--feet-gait-weight > 0 requires --gait-phase-table")
     except (OSError, ValueError, TypeError) as error:
       argument_parser.error(f"Invalid velocity configuration: {error}")
     stage = args.stage or "joint"
     freeze_world_model = bool(args.freeze_world_model)
+    if (
+      freeze_world_model
+      and cfg.foot_contacts
+      and world_saved is not None
+      and not any(
+        key.startswith("foot_contact_head.") for key in world_saved["world"]
+      )
+    ):
+      argument_parser.error(
+        "Enabling gait phase / foot contacts from a world checkpoint without "
+        "foot_contact_head requires online adaptation (--no-freeze-world-model)"
+      )
     if (
       freeze_world_model
       and cfg.self_collisions
@@ -408,6 +444,15 @@ def main():
     )
   if velocity.variable_posture_weight > 0 and variable_posture is None:
     raise ValueError("variable_posture_weight > 0 requires a variable posture table")
+  gait_phase_table = None
+  if saved is not None and "gait_phase_table" in saved:
+    gait_phase_table = GaitPhaseTable.from_dict(
+      saved["gait_phase_table"], device=args.device
+    )
+  elif args.gait_phase_table is not None:
+    gait_phase_table = GaitPhaseTable.load(args.gait_phase_table, device=args.device)
+  if velocity.feet_gait_weight > 0 and gait_phase_table is None:
+    raise ValueError("feet_gait_weight > 0 requires a gait phase table")
   initial_motion_report = None
   with TrainingRuntime(args, args.output, console) as runtime:
     with simulator_output(runtime.sim_log, verbose=args.verbose_sim):
@@ -415,6 +460,7 @@ def main():
         FoundationConfig.training(
           robot=args.robot,
           self_collisions=cfg.self_collisions,
+          foot_contacts=cfg.foot_contacts,
           manifest=args.manifest,
           motion_storage=cfg.motion_storage,
           motion_fk_cache_frames=cfg.motion_fk_cache_frames,
@@ -429,6 +475,7 @@ def main():
         motion_envs=cfg.num_envs // 2,
         training=True,
         variable_posture=variable_posture,
+        gait_phase_table=gait_phase_table,
       )
       trainer = runtime.trainer = VelocityTrainer(
         env,
@@ -451,20 +498,31 @@ def main():
           transfer = validate_environment(
             env, world_saved, allow_collision_transfer=True
           )
-          if transfer:
+          missing_foot_head = cfg.foot_contacts and not any(
+            key.startswith("foot_contact_head.") for key in world_saved["world"]
+          )
+          if transfer or missing_foot_head:
             incompatible = trainer.world.load_state_dict(
               world_saved["world"], strict=False
             )
-            expected = {
-              key
-              for key in trainer.world.state_dict()
-              if key.startswith("collision_head.")
-            }
+            expected = set()
+            if transfer:
+              expected |= {
+                key
+                for key in trainer.world.state_dict()
+                if key.startswith("collision_head.")
+              }
+            if missing_foot_head:
+              expected |= {
+                key
+                for key in trainer.world.state_dict()
+                if key.startswith("foot_contact_head.")
+              }
             if (
               set(incompatible.missing_keys) != expected or incompatible.unexpected_keys
             ):
               raise ValueError(
-                "Pretrained world weights differ beyond the collision head"
+                "Pretrained world weights differ beyond the collision/foot-contact heads"
               )
           else:
             trainer.world.load_state_dict(world_saved["world"])

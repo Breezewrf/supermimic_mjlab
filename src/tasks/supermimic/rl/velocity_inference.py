@@ -6,6 +6,7 @@ import torch
 
 from ..config.morphology import RobotLayout
 from ..config.velocity_cfg import VelocityConfig
+from ..mdp.gait_phase import GaitPhaseTable
 from ..models.policy import MotionActor
 from ..models.velocity_policy import VelocityActor, VelocityEncoder
 
@@ -33,13 +34,23 @@ def load_velocity_actor(checkpoint: Path, device="cpu"):
     reference_dim=cfg["reference_dim"],
     input_normalization=cfg["actor_input_normalization"],
   )
+  gait_phase_table = (
+    GaitPhaseTable.from_dict(saved["gait_phase_table"], device=device)
+    if "gait_phase_table" in saved
+    else None
+  )
+  phase_dim = 2 if gait_phase_table is not None else 0
   actor = VelocityActor(
     motion,
     VelocityEncoder(
-      velocity.command_scale, cfg.get("amp", "none"), layout.observation_dim
+      velocity.command_scale,
+      cfg.get("amp", "none"),
+      layout.observation_dim,
+      phase_dim=phase_dim,
     ),
   )
   actor.load_state_dict(saved["actor"])
+  actor.gait_phase_table = gait_phase_table
   if not torch.equal(
     actor.encoder.command_scale, torch.tensor(velocity.command_scale).float()
   ):

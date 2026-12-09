@@ -52,6 +52,7 @@ def main():
         ),
         VelocityConfig(**saved["velocity_config"]),
         args.device,
+        gait_phase_table=getattr(actor, "gait_phase_table", None),
       )
       validate_environment(env, saved)
       report = evaluate_velocity(

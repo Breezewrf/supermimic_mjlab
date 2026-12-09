@@ -43,20 +43,28 @@ class VelocityTrainer(OnlineTrainer):
       raise ValueError("Too many critic minibatches for each interface")
     if env.foundation_config.self_collisions != config.self_collisions:
       raise ValueError("Environment and world model self-collision settings differ")
+    if env.foundation_config.foot_contacts != config.foot_contacts:
+      raise ValueError("Environment and world model foot-contact settings differ")
     super().__init__(env, metadata, config, total_iterations=total_iterations)
     self.stage = stage
     self.freeze_world_model = freeze_world_model
     if self.freeze_world_model:
       self.world.requires_grad_(False)
     self.velocity_config = env.velocity_config
+    self.gait_phase_table = getattr(env, "gait_phase_table", None)
+    phase_dim = 2 if self.gait_phase_table is not None else 0
     self.velocity_encoder = VelocityEncoder(
-      self.velocity_config.command_scale, config.amp, self.actor.observation_dim
+      self.velocity_config.command_scale,
+      config.amp,
+      self.actor.observation_dim,
+      phase_dim=phase_dim,
     ).to(self.device)
     self.velocity_critic = VelocityCritic(
       metadata["default_q"],
       self.velocity_config.command_scale,
       config.critic_dims,
       config.amp,
+      phase_dim=phase_dim,
     ).to(self.device)
     self.velocity_optimizer = torch.optim.Adam(
       self.velocity_encoder.parameters(),
@@ -136,6 +144,7 @@ class VelocityTrainer(OnlineTrainer):
           inputs["command"],
           self.env.previous_action[v],
           self.env.context[v],
+          inputs.get("phase"),
         )
       )
       action = torch.empty(
@@ -154,6 +163,7 @@ class VelocityTrainer(OnlineTrainer):
         latent = self.velocity_encoder(
           self.actor.normalize_history(inputs["history"][v]),
           inputs["command"],
+          inputs.get("phase"),
         )
         action[v] = self.actor.decode(inputs["history"][v], latent)
       noise = torch.randn(action.shape, device=self.device, generator=self.noise_rng)
@@ -292,6 +302,14 @@ class VelocityTrainer(OnlineTrainer):
           prediction["collision_logit"] = self.world.collision_logit(
             batch["state"], batch["action"], batch["context"]
           )
+      if cfg.foot_contacts:
+        for prediction, batch in (
+          (motion_prediction, motion),
+          (velocity_prediction, velocity),
+        ):
+          prediction["foot_contact_logit"] = self.world.foot_contact_logit(
+            batch["state"], batch["action"], batch["context"]
+          )
       motion_loss, motion_parts = world_model_loss(
         motion_prediction, motion, analytic_losses=False
       )
@@ -303,7 +321,7 @@ class VelocityTrainer(OnlineTrainer):
         motion_loss * len(motion["state"]) + velocity_loss * len(velocity["state"])
       ) / cfg.wm_batch_size
       norm = checked_step(loss, self.world, self.world_optimizer)
-      for key, value in {
+      update_row = {
         "wm_loss": float(loss.detach()),
         "wm_motion_loss": float(motion_loss.detach()),
         "wm_velocity_loss": float(velocity_loss.detach()),
@@ -315,7 +333,18 @@ class VelocityTrainer(OnlineTrainer):
           ).detach()
         )
         / cfg.wm_batch_size,
-      }.items():
+      }
+      if cfg.foot_contacts:
+        update_row["wm_foot_contact"] = (
+          float(
+            (
+              motion_parts["foot_contact"] * len(motion["state"])
+              + velocity_parts["foot_contact"] * len(velocity["state"])
+            ).detach()
+          )
+          / cfg.wm_batch_size
+        )
+      for key, value in update_row.items():
         totals[key] = totals.get(key, 0.0) + value / cfg.wm_batches
       self.world_updates += 1
     self.world_optimizer.zero_grad(set_to_none=True)
@@ -416,8 +445,19 @@ class VelocityTrainer(OnlineTrainer):
           target = self.actor.encode_motion(
             self.actor.reference_features(reference, self.actor.default_q)
           )
+        phase_obs = (
+          self.gait_phase_table.encode(
+            starts["gait_phase"][selected],
+            starts["command"][selected],
+            self.velocity_config,
+          )
+          if self.gait_phase_table is not None
+          else None
+        )
         latent = self.velocity_encoder(
-          self.actor.normalize_history(history), starts["command"][selected]
+          self.actor.normalize_history(history),
+          starts["command"][selected],
+          phase_obs,
         )
         loss = (latent - target).square().mean()
         norm = checked_step(
@@ -446,6 +486,7 @@ class VelocityTrainer(OnlineTrainer):
         control_step=self.env.control_steps,
         kernels=self.velocity_kernels,
         variable_posture=self.variable_posture,
+        gait_phase_table=self.gait_phase_table,
       )
       loss = (
         -trace["objective"]
@@ -520,7 +561,7 @@ class VelocityTrainer(OnlineTrainer):
     }
 
   def velocity_policy_state_dict(self):
-    return {
+    result = {
       "kind": "supermimic_velocity_actor",
       "schema_version": 1,
       "observation_schema": f"proprioceptive_{self.actor.observation_dim}_v1",
@@ -533,6 +574,9 @@ class VelocityTrainer(OnlineTrainer):
       "velocity_updates": self.velocity_updates,
       "actor": VelocityActor(self.actor, self.velocity_encoder).state_dict(),
     }
+    if self.gait_phase_table is not None:
+      result["gait_phase_table"] = self.gait_phase_table.to_dict()
+    return result
 
   def state_dict(self):
     result = super().state_dict()
@@ -566,6 +610,9 @@ class VelocityTrainer(OnlineTrainer):
       result[name] = getattr(self, name).state_dict()
     if self.variable_posture is not None:
       result["variable_posture"] = self.variable_posture.to_dict()
+    if self.gait_phase_table is not None:
+      result["gait_phase_table"] = self.gait_phase_table.to_dict()
+      result["gait_phase"] = self.env.gait_phase.cpu().clone()
     return result
 
   def load_state_dict(self, saved, *, allow_timing_override=False):
@@ -586,6 +633,8 @@ class VelocityTrainer(OnlineTrainer):
       "stand_still_reference",
       "variable_posture_weight",
       "variable_posture_min_std",
+      "feet_gait_weight",
+      "gait_phase_offset",
     }
     if (
       saved_velocity.keys() - current_velocity.keys()
@@ -616,6 +665,7 @@ class VelocityTrainer(OnlineTrainer):
         "motion_fk_cache_frames": 262144,
         "reset_softmax_cap": DEFAULT_RESET_SOFTMAX_CAP,
         "self_collisions": False,
+        "foot_contacts": False,
         **saved["config"],
       }
     ) != asdict(self.config) or saved["clips"] != self.env.library.names:
@@ -670,6 +720,8 @@ class VelocityTrainer(OnlineTrainer):
       self.env.episode_id[ids] = buffer.data["episode_id"][:count].max(0).values + 1
     for key, value in saved["command_state"].items():
       self.env.command_state[key].copy_(value)
+    if "gait_phase" in saved:
+      self.env.gait_phase.copy_(saved["gait_phase"])
     self.env.command_rng.set_state(saved["command_rng"].cpu())
     restore_rng(saved["rng"])
     for name in ("noise_rng", "imagination_rng", "critic_rng"):

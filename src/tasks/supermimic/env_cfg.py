@@ -18,6 +18,7 @@ from mjlab.viewer import ViewerConfig
 from .config.robot_cfg import (
   COLLISION_SUBSTEPS,
   FOOT_COLLISION_EXPR,
+  FOOT_CONTACT_BODY_EXPR,
   get_supermimic_robot_cfg,
 )
 from .config.task_cfg import FoundationConfig
@@ -45,9 +46,9 @@ def make_env_cfg(config: FoundationConfig) -> ManagerBasedRlEnvCfg:
   robot_cfg = get_supermimic_robot_cfg(
     config.robot, self_collisions=config.self_collisions
   )
-  sensors = ()
+  sensors = []
   if config.self_collisions:
-    sensors = (
+    sensors.append(
       ContactSensorCfg(
         name="self_collision",
         primary=ContactMatch(mode="subtree", pattern="pelvis", entity="robot"),
@@ -56,8 +57,23 @@ def make_env_cfg(config: FoundationConfig) -> ManagerBasedRlEnvCfg:
         reduce="maxforce",
         num_slots=1,
         history_length=COLLISION_SUBSTEPS,
-      ),
+      )
     )
+  if config.foot_contacts:
+    sensors.append(
+      ContactSensorCfg(
+        name="feet_ground_contact",
+        primary=ContactMatch(
+          mode="subtree", pattern=FOOT_CONTACT_BODY_EXPR, entity="robot"
+        ),
+        secondary=ContactMatch(mode="body", pattern="terrain"),
+        fields=("found", "force"),
+        reduce="netforce",
+        num_slots=1,
+        history_length=COLLISION_SUBSTEPS,
+      )
+    )
+  sensors = tuple(sensors)
   joint_names = [j.name for j in robot_cfg.spec_fn().joints]
   return ManagerBasedRlEnvCfg(
     seed=config.seed,
