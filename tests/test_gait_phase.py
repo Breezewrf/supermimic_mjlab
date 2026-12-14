@@ -7,7 +7,10 @@ from pathlib import Path
 import numpy as np
 import torch
 
-from scripts.data.extract_gait_phase import build_gait_phase_table
+from scripts.data.extract_gait_phase import (
+  build_gait_phase_table,
+  build_gait_phase_table_from_measured,
+)
 from src.tasks.supermimic.config.rl_cfg import OnlineConfig
 from src.tasks.supermimic.config.task_cfg import FoundationConfig, STEP_DT
 from src.tasks.supermimic.config.velocity_cfg import VelocityConfig
@@ -98,6 +101,18 @@ class GaitPhaseTests(unittest.TestCase):
       loaded = GaitPhaseTable.load(path)
       self.assertEqual(loaded.grid_shape, (3, 3, 1))
       self.assertIn("source_sha256", loaded.metadata)
+
+  def test_build_gait_phase_table_from_measured_interpolates_scattered(self):
+    axes = (np.array([0.5, 1.5]), np.array([0.0]), np.array([0.0]))
+    coords = np.array([[0.5, 0.0, 0.0], [1.5, 0.0, 0.0]])
+    periods = np.array([1.2, 0.6])
+    stances = np.array([0.7, 0.4])
+    table = build_gait_phase_table_from_measured(
+      axes, coords, periods, stances, {"velocity_key": "measured_velocity"}
+    )
+    per, st = table.query(torch.tensor([[1.0, 0.0, 0.0]]))
+    self.assertAlmostEqual(float(per[0]), 0.9, places=5)
+    self.assertAlmostEqual(float(st[0]), 0.55, places=5)
 
   def test_world_model_foot_contact_head_and_end_to_end_training_resume(self):
     metadata = robot_metadata("g1_29dof", self_collisions=False)

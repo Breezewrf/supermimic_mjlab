@@ -1,4 +1,11 @@
-"""Differentiable 3D trilinear variable-posture table extracted from MotionBrick."""
+"""Differentiable 3D/4D variable-posture table extracted from MotionBrick.
+
+Supports:
+  - schema_version 1: 3D (vx, vy, wz) -> (q_mean, q_std) via trilinear interpolation.
+  - schema_version 2: 4D (vx, vy, wz, phase) -> (q_mean, q_std) via 3D trilinear
+    interpolation in velocity and circular linear interpolation in gait phase [0, 1),
+    where phase=0 aligns with left-foot touchdown (matching GaitPhaseTable offset=(0, 0.5)).
+"""
 
 from __future__ import annotations
 
@@ -9,6 +16,7 @@ import torch
 from torch import Tensor
 
 SCHEMA_VERSION = 1
+PHASE_SCHEMA_VERSION = 2
 
 
 def _axis_brackets(axis: Tensor, coord: Tensor) -> tuple[Tensor, Tensor, Tensor]:
@@ -25,7 +33,7 @@ def _axis_brackets(axis: Tensor, coord: Tensor) -> tuple[Tensor, Tensor, Tensor]
 
 
 class VariablePostureTable:
-  """Command-conditioned (q_mean, q_std) lookup with smooth trilinear interpolation."""
+  """Command (and optionally phase) conditioned (q_mean, q_std) differentiable lookup."""
 
   def __init__(
     self,
@@ -52,10 +60,25 @@ class VariablePostureTable:
     mean = torch.as_tensor(q_mean, dtype=torch.float32, device=device)
     std = torch.as_tensor(q_std, dtype=torch.float32, device=device)
     names = list(joint_names)
-    expected_shape = (*grid_shape, len(names))
-    if mean.shape != expected_shape or std.shape != expected_shape:
+    if mean.shape != std.shape:
       raise ValueError(
-        f"Expected posture grid shape {expected_shape}, got {tuple(mean.shape)} and {tuple(std.shape)}"
+        f"q_mean shape {tuple(mean.shape)} does not match q_std shape {tuple(std.shape)}"
+      )
+    if mean.ndim == 4:
+      expected_shape = (*grid_shape, len(names))
+      phase_bins = 0
+    elif mean.ndim == 5:
+      phase_bins = int(mean.shape[3])
+      if phase_bins < 2:
+        raise ValueError("4D phase posture table requires at least 2 phase bins")
+      expected_shape = (*grid_shape, phase_bins, len(names))
+    else:
+      raise ValueError(
+        f"Expected 4D [Nx,Ny,Nz,J] or 5D [Nx,Ny,Nz,P,J] tensor, got {tuple(mean.shape)}"
+      )
+    if mean.shape != expected_shape:
+      raise ValueError(
+        f"Expected posture grid shape {expected_shape}, got {tuple(mean.shape)}"
       )
     if not torch.isfinite(mean).all() or not torch.isfinite(std).all():
       raise ValueError("Posture table contains nonfinite values")
@@ -73,9 +96,14 @@ class VariablePostureTable:
     self.q_mean = mean.contiguous()
     self.q_std = std.contiguous()
     self.joint_names = names
+    self.phase_bins = phase_bins
     self.observed_mask = mask.contiguous()
     self.metadata = dict(metadata or {})
     self._packed = torch.cat((self.q_mean, self.q_std), dim=-1).contiguous()
+
+  @property
+  def has_phase(self) -> bool:
+    return self.phase_bins > 0
 
   @property
   def device(self) -> torch.device:
@@ -123,7 +151,44 @@ class VariablePostureTable:
       device=self.device,
     )
 
-  def query(self, command: Tensor, *, min_std: float = 0.05) -> tuple[Tensor, Tensor]:
+  def _trilinear_3d(
+    self,
+    x0: Tensor,
+    x1: Tensor,
+    wx0: Tensor,
+    wx1: Tensor,
+    y0: Tensor,
+    y1: Tensor,
+    wy0: Tensor,
+    wy1: Tensor,
+    z0: Tensor,
+    z1: Tensor,
+    wz0: Tensor,
+    wz1: Tensor,
+    p: Tensor | None = None,
+  ) -> Tensor:
+    packed = self._packed
+    if p is None:
+      c00 = packed[x0, y0, z0] * wz0 + packed[x0, y0, z1] * wz1
+      c01 = packed[x0, y1, z0] * wz0 + packed[x0, y1, z1] * wz1
+      c10 = packed[x1, y0, z0] * wz0 + packed[x1, y0, z1] * wz1
+      c11 = packed[x1, y1, z0] * wz0 + packed[x1, y1, z1] * wz1
+    else:
+      c00 = packed[x0, y0, z0, p] * wz0 + packed[x0, y0, z1, p] * wz1
+      c01 = packed[x0, y1, z0, p] * wz0 + packed[x0, y1, z1, p] * wz1
+      c10 = packed[x1, y0, z0, p] * wz0 + packed[x1, y0, z1, p] * wz1
+      c11 = packed[x1, y1, z0, p] * wz0 + packed[x1, y1, z1, p] * wz1
+    c0 = c00 * wy0 + c01 * wy1
+    c1 = c10 * wy0 + c11 * wy1
+    return c0 * wx0 + c1 * wx1
+
+  def query(
+    self,
+    command: Tensor,
+    *,
+    phase: Tensor | None = None,
+    min_std: float = 0.05,
+  ) -> tuple[Tensor, Tensor]:
     if command.shape[-1] != 3:
       raise ValueError(f"Expected command shape [..., 3], got {tuple(command.shape)}")
     ax_x, ax_y, ax_z = self.axes
@@ -136,26 +201,47 @@ class VariablePostureTable:
     wx0 = 1.0 - wx1
     wy0 = 1.0 - wy1
     wz0 = 1.0 - wz1
-    packed = self._packed
-    c00 = packed[x0, y0, z0] * wz0 + packed[x0, y0, z1] * wz1
-    c01 = packed[x0, y1, z0] * wz0 + packed[x0, y1, z1] * wz1
-    c10 = packed[x1, y0, z0] * wz0 + packed[x1, y0, z1] * wz1
-    c11 = packed[x1, y1, z0] * wz0 + packed[x1, y1, z1] * wz1
-    c0 = c00 * wy0 + c01 * wy1
-    c1 = c10 * wy0 + c11 * wy1
-    interpolated = c0 * wx0 + c1 * wx1
+    if self.has_phase:
+      if phase is None:
+        raise ValueError(
+          "4D phase-conditioned VariablePostureTable requires gait_phase input"
+        )
+      if phase.shape != command.shape[:-1]:
+        raise ValueError(
+          f"Expected phase shape {tuple(command.shape[:-1])}, got {tuple(phase.shape)}"
+        )
+      pos = torch.remainder(phase, 1.0) * self.phase_bins
+      floor_pos = torch.floor(pos)
+      p0 = floor_pos.long() % self.phase_bins
+      p1 = (p0 + 1) % self.phase_bins
+      wp1 = (pos - floor_pos).unsqueeze(-1)
+      wp0 = 1.0 - wp1
+      v0 = self._trilinear_3d(x0, x1, wx0, wx1, y0, y1, wy0, wy1, z0, z1, wz0, wz1, p0)
+      v1 = self._trilinear_3d(x0, x1, wx0, wx1, y0, y1, wy0, wy1, z0, z1, wz0, wz1, p1)
+      interpolated = v0 * wp0 + v1 * wp1
+    else:
+      interpolated = self._trilinear_3d(
+        x0, x1, wx0, wx1, y0, y1, wy0, wy1, z0, z1, wz0, wz1
+      )
     q_mean, q_std = interpolated.split(self.num_joints, dim=-1)
     return q_mean, q_std.clamp_min(min_std)
 
-  def reward(self, q: Tensor, command: Tensor, *, min_std: float = 0.05) -> Tensor:
-    q_mean, q_std = self.query(command, min_std=min_std)
+  def reward(
+    self,
+    q: Tensor,
+    command: Tensor,
+    *,
+    phase: Tensor | None = None,
+    min_std: float = 0.05,
+  ) -> Tensor:
+    q_mean, q_std = self.query(command, phase=phase, min_std=min_std)
     normalized_error_sq = ((q - q_mean) / q_std).square().mean(dim=-1)
     return torch.exp(-normalized_error_sq)
 
   def to_dict(self) -> dict:
     return {
       "kind": "supermimic_variable_posture_table",
-      "schema_version": SCHEMA_VERSION,
+      "schema_version": PHASE_SCHEMA_VERSION if self.has_phase else SCHEMA_VERSION,
       "axes": [ax.detach().cpu().clone() for ax in self.axes],
       "q_mean": self.q_mean.detach().cpu().clone(),
       "q_std": self.q_std.detach().cpu().clone(),
@@ -180,7 +266,7 @@ class VariablePostureTable:
   ) -> VariablePostureTable:
     if payload.get("kind") != "supermimic_variable_posture_table":
       raise ValueError("Expected a supermimic_variable_posture_table checkpoint")
-    if payload.get("schema_version") != SCHEMA_VERSION:
+    if payload.get("schema_version") not in (SCHEMA_VERSION, PHASE_SCHEMA_VERSION):
       raise ValueError(
         f"Unsupported variable posture schema version: {payload.get('schema_version')}"
       )

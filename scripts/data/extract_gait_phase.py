@@ -14,11 +14,16 @@ from tqdm import tqdm
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 
+from scripts.data.extract_variable_posture import _grid_resample_idw
 from src.tasks.supermimic.mdp.gait_phase import GaitPhaseTable
 
 
 def _accumulate_from_dataset(
-  dataset_dir: Path, *, min_stride_s: float = 0.3, max_stride_s: float = 3.0
+  dataset_dir: Path,
+  *,
+  velocity_key: str = "measured",
+  min_stride_s: float = 0.3,
+  max_stride_s: float = 3.0,
 ):
   manifest = json.loads((dataset_dir / "manifest.json").read_text())
   if not manifest.get("last_run_complete", True):
@@ -27,13 +32,20 @@ def _accumulate_from_dataset(
   names = sorted(clips)
   if not names:
     raise ValueError("No clips found in MotionBrick manifest")
-  # Store all unique commands so grid axes match the full MotionBrick velocity grid.
+  nominal_commands = np.asarray(
+    [clips[name]["command"] for name in names], dtype=np.float64
+  )
+  nominal_axes = tuple(
+    np.unique(np.round(nominal_commands[:, d], 6)) for d in range(3)
+  )
   all_commands: set[tuple[float, float, float]] = set()
-  # Map cmd -> (list_of_stride_periods, stance_sum, stance_count)
   stats: dict[tuple[float, float, float], list] = {}
+  coords, periods, stances = [], [], []
   total_strides = 0
   skipped_no_stride = 0
-  for name in tqdm(names, desc="Extract gait phase (dataset)", mininterval=2):
+  for name in tqdm(
+    names, desc=f"Extract gait phase ({velocity_key})", mininterval=2
+  ):
     entry = clips[name]
     cmd = tuple(float(round(x, 6)) for x in entry["command"])
     all_commands.add(cmd)
@@ -46,6 +58,11 @@ def _accumulate_from_dataset(
       ev_frame = np.asarray(source["event_frame"], dtype=np.int64)
       ev_foot = np.asarray(source["event_foot"], dtype=np.int64)
       ev_kind = np.asarray(source["event_kind"], dtype=np.int64)
+      mv = (
+        np.asarray(source["measured_velocity"], dtype=np.float64)
+        if velocity_key == "measured"
+        else None
+      )
     gaps_all = []
     for foot in (0, 1):
       td = ev_frame[(ev_foot == foot) & (ev_kind == 1)]
@@ -66,15 +83,23 @@ def _accumulate_from_dataset(
     else:
       stance_sum = float(contact.sum())
       stance_count = int(contact.size)
-    bucket = stats.get(cmd)
-    if bucket is None:
-      bucket = [[], 0.0, 0]
-      stats[cmd] = bucket
-    bucket[0].append(strides)
-    bucket[1] += stance_sum
-    bucket[2] += stance_count
+    if velocity_key == "measured":
+      if mv is None or mv.ndim != 2 or mv.shape != (len(contact), 3) or not np.isfinite(mv).all():
+        raise ValueError(f"Invalid measured_velocity array in clip: {name}")
+      coords.append(mv.mean(axis=0))
+      periods.append(float(np.median(strides)))
+      stances.append(float(np.clip(stance_sum / stance_count, 0.05, 0.95)))
+    else:
+      bucket = stats.get(cmd)
+      if bucket is None:
+        bucket = [[], 0.0, 0]
+        stats[cmd] = bucket
+      bucket[0].append(strides)
+      bucket[1] += stance_sum
+      bucket[2] += stance_count
   metadata = {
     "source_kind": "motionbrick_dataset",
+    "velocity_key": "measured_velocity" if velocity_key == "measured" else "command",
     "source_dir": str(dataset_dir.resolve()),
     "extraction_sha256": manifest.get("config_sha256"),
     "num_clips": len(names),
@@ -83,7 +108,14 @@ def _accumulate_from_dataset(
     "min_stride_s": min_stride_s,
     "max_stride_s": max_stride_s,
   }
-  return all_commands, stats, metadata
+  if velocity_key == "measured":
+    scattered = (
+      np.asarray(coords, dtype=np.float64),
+      np.asarray(periods, dtype=np.float64),
+      np.asarray(stances, dtype=np.float64),
+    )
+    return nominal_axes, all_commands, None, scattered, metadata
+  return nominal_axes, all_commands, stats, None, metadata
 
 
 def build_gait_phase_table(
@@ -151,6 +183,40 @@ def build_gait_phase_table(
   )
 
 
+def build_gait_phase_table_from_measured(
+  axes: tuple[np.ndarray, np.ndarray, np.ndarray],
+  sample_coords: np.ndarray,
+  sample_periods: np.ndarray,
+  sample_stances: np.ndarray,
+  metadata: dict,
+  *,
+  fill_neighbors: int = 8,
+) -> GaitPhaseTable:
+  if not len(sample_coords):
+    raise ValueError("Cannot build gait phase table from empty measured samples")
+  (period, stance_ratio), nearest_dist = _grid_resample_idw(
+    axes, sample_coords, [sample_periods, sample_stances], k=fill_neighbors
+  )
+  observed = nearest_dist <= 1.0
+  full_metadata = {
+    **metadata,
+    "num_samples": int(len(sample_coords)),
+    "grid_shape": [len(ax) for ax in axes],
+    "observed_cells": int(observed.sum()),
+    "filled_cells": int((~observed).sum()),
+    "fill_neighbors": fill_neighbors,
+    "nearest_normalized_dist_median": float(np.median(nearest_dist)),
+    "nearest_normalized_dist_max": float(np.max(nearest_dist)),
+  }
+  return GaitPhaseTable(
+    tuple(torch.from_numpy(ax.astype(np.float32)) for ax in axes),
+    torch.from_numpy(period.astype(np.float32)),
+    torch.from_numpy(stance_ratio.astype(np.float32)),
+    observed_mask=torch.from_numpy(observed),
+    metadata=full_metadata,
+  )
+
+
 def parser() -> argparse.ArgumentParser:
   p = argparse.ArgumentParser(description=__doc__)
   p.add_argument(
@@ -158,6 +224,12 @@ def parser() -> argparse.ArgumentParser:
     type=Path,
     default=Path("outputs/motionbrick_joint_states_combined"),
     help="MotionBrick exported joint-states directory containing manifest.json",
+  )
+  p.add_argument(
+    "--velocity-key",
+    choices=("measured", "command"),
+    default="measured",
+    help="Key table by each clip's actual mean measured_velocity (default) or nominal filename command",
   )
   p.add_argument(
     "--output",
@@ -177,12 +249,26 @@ def main():
     raise ValueError("Stride bounds must be positive and ordered")
   if args.fill_neighbors < 1:
     raise ValueError("--fill-neighbors must be positive")
-  all_commands, stats, metadata = _accumulate_from_dataset(
-    args.dataset, min_stride_s=args.min_stride_s, max_stride_s=args.max_stride_s
+  axes, all_commands, stats, scattered, metadata = _accumulate_from_dataset(
+    args.dataset,
+    velocity_key=args.velocity_key,
+    min_stride_s=args.min_stride_s,
+    max_stride_s=args.max_stride_s,
   )
-  table = build_gait_phase_table(
-    all_commands, stats, metadata, fill_neighbors=args.fill_neighbors
-  )
+  if scattered is not None:
+    coords, periods, stances = scattered
+    table = build_gait_phase_table_from_measured(
+      axes,
+      coords,
+      periods,
+      stances,
+      metadata,
+      fill_neighbors=args.fill_neighbors,
+    )
+  else:
+    table = build_gait_phase_table(
+      all_commands, stats, metadata, fill_neighbors=args.fill_neighbors
+    )
   out_path = table.save(args.output)
   summary = {
     "output": str(out_path.resolve()),
@@ -202,7 +288,8 @@ def main():
   out_path.with_suffix(".summary.json").write_text(json.dumps(summary, indent=2) + "\n")
   print(
     f"Saved gait phase table to {out_path} "
-    f"(grid={table.grid_shape}, observed={table.metadata['observed_cells']}, "
+    f"(key={table.metadata['velocity_key']}, grid={table.grid_shape}, "
+    f"observed={table.metadata['observed_cells']}, "
     f"filled={table.metadata['filled_cells']}, "
     f"period=[{summary['period_min_s']:.3f}, {summary['period_max_s']:.3f}]s, "
     f"stance=[{summary['stance_ratio_min']:.3f}, {summary['stance_ratio_max']:.3f}])"

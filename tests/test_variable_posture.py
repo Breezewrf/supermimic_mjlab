@@ -7,7 +7,11 @@ from pathlib import Path
 import numpy as np
 import torch
 
-from scripts.data.extract_variable_posture import build_posture_table
+from scripts.data.extract_variable_posture import (
+  _clip_phase_posture_stats,
+  build_posture_table,
+  build_posture_table_from_measured,
+)
 from src.tasks.supermimic.config.morphology import robot_layout
 from src.tasks.supermimic.config.task_cfg import MOTION_ANCHOR_INDEX, STEP_DT
 from src.tasks.supermimic.config.velocity_cfg import VelocityConfig
@@ -98,6 +102,85 @@ class VariablePostureTests(unittest.TestCase):
     self.assertAlmostEqual(float(mean[0, 0]), 0.4, places=5)
     self.assertAlmostEqual(float(mean[0, 1]), -0.1, places=5)
     self.assertAlmostEqual(float(std[0, 0]), 0.1, places=5)
+
+  def test_build_posture_table_from_measured_snaps_exact_points(self):
+    axes = (
+      np.array([-0.5, 0.0, 0.5]),
+      np.array([0.0]),
+      np.array([0.0]),
+    )
+    coords = np.array([[-0.5, 0.0, 0.0], [1e-5, 0.0, 0.0], [0.5, 0.0, 0.0]])
+    means = np.array([[0.1, -0.1], [0.0, 0.0], [0.3, -0.3]])
+    stds = np.array([[0.2, 0.2], [0.01, 0.01], [0.4, 0.4]])
+    table = build_posture_table_from_measured(
+      ["j0", "j1"], axes, coords, means, stds, {"velocity_key": "measured_velocity"}
+    )
+    m0, s0 = table.query(torch.tensor([[0.0, 0.0, 0.0]]), min_std=0.05)
+    self.assertAlmostEqual(float(m0[0, 0]), 0.0, places=5)
+    self.assertAlmostEqual(float(s0[0, 0]), 0.05, places=5)
+    m1, s1 = table.query(torch.tensor([[0.5, 0.0, 0.0]]), min_std=0.05)
+    self.assertAlmostEqual(float(m1[0, 0]), 0.3, places=5)
+    self.assertAlmostEqual(float(s1[0, 0]), 0.4, places=5)
+
+  def test_4d_phase_table_circular_interp_differentiable_and_roundtrip(self):
+    vx = torch.tensor([0.0, 1.0])
+    vy = torch.tensor([0.0])
+    wz = torch.tensor([0.0])
+    phase_bins = 4  # centers at 0.0, 0.25, 0.5, 0.75
+    phases = torch.arange(phase_bins, dtype=torch.float32) / phase_bins
+    # Sinusoidal gait in joint 0 at vx=1, zero at vx=0.
+    q_mean = torch.zeros(2, 1, 1, phase_bins, 2)
+    q_mean[1, 0, 0, :, 0] = torch.sin(2 * torch.pi * phases)
+    q_mean[1, 0, 0, :, 1] = torch.cos(2 * torch.pi * phases)
+    q_std = torch.full_like(q_mean, 0.1)
+    table = VariablePostureTable((vx, vy, wz), q_mean, q_std, ["j0", "j1"])
+    self.assertTrue(table.has_phase)
+    self.assertEqual(table.phase_bins, 4)
+    # Missing phase raises.
+    with self.assertRaises(ValueError):
+      table.query(torch.tensor([[1.0, 0.0, 0.0]]))
+    # Wrap-around midpoint between bin 3 (0.75 -> sin=-1, cos=0) and bin 0 (0.0 -> sin=0, cos=1).
+    cmd = torch.tensor([[1.0, 0.0, 0.0]])
+    ph = torch.tensor([0.875])
+    m, s = table.query(cmd, phase=ph, min_std=0.05)
+    self.assertAlmostEqual(float(m[0, 0]), -0.5, places=5)
+    self.assertAlmostEqual(float(m[0, 1]), 0.5, places=5)
+    # Interior command & phase carry non-zero gradients in q, command, and phase.
+    cmd_g = torch.tensor([[0.6, 0.0, 0.0]], requires_grad=True)
+    ph_g = torch.tensor([0.80], requires_grad=True)
+    q = torch.tensor([[0.0, 0.0]], requires_grad=True)
+    rew = table.reward(q, cmd_g, phase=ph_g, min_std=0.05)
+    rew.sum().backward()
+    self.assertTrue(q.grad is not None and q.grad.abs().sum() > 0)
+    self.assertTrue(cmd_g.grad is not None and cmd_g.grad.abs().sum() > 0)
+    self.assertTrue(ph_g.grad is not None and ph_g.grad.abs().sum() > 0)
+    # Save/load roundtrip preserves 4D schema_version=2 and phase_bins.
+    with tempfile.TemporaryDirectory() as tmp:
+      path = Path(tmp) / "table4d.pt"
+      table.save(path)
+      loaded = VariablePostureTable.load(path, joint_names=["j1", "j0"])
+      self.assertTrue(loaded.has_phase)
+      self.assertEqual(loaded.phase_bins, 4)
+      m2, _ = loaded.query(torch.tensor([[1.0, 0.0, 0.0]]), phase=torch.tensor([0.875]))
+      self.assertAlmostEqual(float(m2[0, 0]), 0.5, places=5)
+      self.assertAlmostEqual(float(m2[0, 1]), -0.5, places=5)
+
+  def test_clip_phase_posture_stats_aligns_to_left_foot_touchdown(self):
+    # 50 Hz, 1.0s period (50 frames), 3 full strides = 150 frames.
+    t = np.arange(150, dtype=np.float64)
+    q = np.stack((np.cos(2 * np.pi * t / 50.0), np.sin(2 * np.pi * t / 50.0)), axis=-1)
+    ev_frame = np.array([0, 50, 100, 150], dtype=np.int64)
+    ev_foot = np.zeros(4, dtype=np.int64)
+    ev_kind = np.ones(4, dtype=np.int64)
+    means, stds, had = _clip_phase_posture_stats(
+      q, ev_frame, ev_foot, ev_kind, fps=50.0, phase_bins=8
+    )
+    self.assertTrue(had)
+    self.assertEqual(means.shape, (8, 2))
+    # Bin 0 is centered at phase=0 (cos=1, sin=0); bin 4 at phase=0.5 (cos=-1, sin=0).
+    self.assertGreater(means[0, 0], 0.9)
+    self.assertLess(means[4, 0], -0.9)
+    self.assertLess(stds[0, 0], 0.15)
 
   def test_velocity_reward_and_metric_schema_integration(self):
     layout = robot_layout("g1_29dof")

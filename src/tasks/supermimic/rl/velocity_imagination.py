@@ -18,7 +18,14 @@ def velocity_step(
 
 
 def velocity_signals(
-  world, state, command, action, previous_action, cfg, variable_posture=None
+  world,
+  state,
+  command,
+  action,
+  previous_action,
+  cfg,
+  variable_posture=None,
+  gait_phase=None,
 ):
   reward, _ = velocity_reward(
     state,
@@ -30,6 +37,7 @@ def velocity_signals(
     world.kinematics.default_q,
     cfg,
     variable_posture=variable_posture,
+    gait_phase=gait_phase,
   )
   return reward, velocity_failure(state, cfg)["termination_probability"]
 
@@ -59,8 +67,8 @@ class VelocityKernels:
       )
     )
     self.signals = build(
-      lambda state, command, action, previous: velocity_signals(
-        world, state, command, action, previous, cfg, variable_posture
+      lambda state, command, action, previous, gait_phase=None: velocity_signals(
+        world, state, command, action, previous, cfg, variable_posture, gait_phase
       )
     )
 
@@ -132,7 +140,7 @@ def imagine_velocity(
         actor, encoder, world, state, history, command, context, phase_obs
       )
       reward, failure = velocity_signals(
-        world, next_state, command, action, previous, cfg, variable_posture
+        world, next_state, command, action, previous, cfg, variable_posture, gait_phase
       )
     else:
       next_state, action, observation, latent = (
@@ -140,7 +148,11 @@ def imagine_velocity(
         if phase_obs is not None
         else kernels.step(state, history, command, context)
       )
-      reward, failure = kernels.signals(next_state, command, action, previous)
+      reward, failure = (
+        kernels.signals(next_state, command, action, previous, gait_phase)
+        if gait_phase is not None
+        else kernels.signals(next_state, command, action, previous)
+      )
     if sensor_noise:
       observation = add_sensor_noise(observation, generator, actor.default_q.numel())
     if world.self_collisions:

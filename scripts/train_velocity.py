@@ -453,6 +453,14 @@ def main():
     gait_phase_table = GaitPhaseTable.load(args.gait_phase_table, device=args.device)
   if velocity.feet_gait_weight > 0 and gait_phase_table is None:
     raise ValueError("feet_gait_weight > 0 requires a gait phase table")
+  if (
+    variable_posture is not None
+    and variable_posture.has_phase
+    and gait_phase_table is None
+  ):
+    raise ValueError(
+      "4D phase-conditioned --variable-posture-table requires --gait-phase-table"
+    )
   initial_motion_report = None
   with TrainingRuntime(args, args.output, console) as runtime:
     with simulator_output(runtime.sim_log, verbose=args.verbose_sim):

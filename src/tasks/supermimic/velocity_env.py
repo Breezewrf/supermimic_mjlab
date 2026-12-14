@@ -54,6 +54,10 @@ class VelocityEnv(SuperMimicEnv):
     super().__init__(config, device)
     if self.variable_posture is not None:
       self.variable_posture = self.variable_posture.select_joints(self.robot.joint_names)
+      if self.variable_posture.has_phase and self.gait_phase_table is None:
+        raise ValueError(
+          "4D phase-conditioned variable_posture requires a gait_phase_table"
+        )
 
   def _load_library(self, config, device):
     return super()._load_library(config, device) if self.training_tasks else None
