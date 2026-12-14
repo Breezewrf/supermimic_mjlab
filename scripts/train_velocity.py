@@ -47,7 +47,9 @@ def parser():
   p = argparse.ArgumentParser(description=__doc__)
   add_robot_argument(p)
   add_reset_sampling_arguments(p)
-  p.add_argument("--manifest", type=Path)
+  p.add_argument(
+    "--manifest", type=Path, help="Reference motions for motion, warmup and joint stages"
+  )
   p.add_argument(
     "--actor-checkpoint",
     type=Path,
@@ -76,8 +78,8 @@ def parser():
   p.add_argument("--output", type=Path)
   p.add_argument(
     "--stage",
-    choices=("motion", "warmup", "joint"),
-    help="Training stage (new runs: joint)",
+    choices=("motion", "warmup", "joint", "velocity"),
+    help="Training stage (default: joint). velocity trains the encoder, decoder and world model with random and standing commands from the default pose",
   )
   p.add_argument("--iterations", type=int, default=100000)
   p.add_argument(
@@ -91,7 +93,7 @@ def parser():
   p.add_argument(
     "--warmup-updates",
     type=int,
-    help="Latent updates before joint training (default: 500)",
+    help="Latent updates before joint training (default: 500, disabled in velocity stage)",
   )
   p.add_argument(
     "--command-hold-seconds",
@@ -141,7 +143,7 @@ def parser():
     "--initial-evaluation-steps",
     type=int,
     default=250,
-    help="Per-clip motion baseline check; 0 skips it",
+    help="Per-clip motion baseline check (skipped with 0 or --stage velocity)",
   )
   p.add_argument(
     "--stand-still-weight", type=float, help="Stand-still pose penalty (default: 0)"
@@ -203,9 +205,15 @@ def main():
       argument_parser.error("Resume into the checkpoint's existing output directory")
   elif args.output.exists():
     argument_parser.error("Output exists; choose a new directory or use --resume")
+  if args.stage == "velocity" and args.freeze_world_model:
+    argument_parser.error("--stage velocity requires an online world model")
+  if args.stage == "velocity" and args.warmup_updates not in (None, 0):
+    argument_parser.error(
+      "--stage velocity trains directly on velocity reward without latent warmup"
+    )
   if not args.resume and args.from_scratch and args.freeze_world_model:
     argument_parser.error("--freeze-world-model requires a pretrained world checkpoint")
-  resolve_robot_arguments(args, argument_parser)
+  resolve_robot_arguments(args, argument_parser, default_manifest=False)
   if args.device.startswith("cuda") and not torch.cuda.is_available():
     raise RuntimeError("CUDA is unavailable in this process")
   torch.manual_seed(args.seed)
@@ -217,10 +225,18 @@ def main():
     if args.resume
     else None
   )
+  if saved is not None and saved.get("kind") != "supermimic_velocity_online":
+    raise ValueError("Expected a velocity training checkpoint")
+  stage = saved["stage"] if saved is not None else args.stage or "joint"
+  # Earlier velocity checkpoints collected with reference commands and resets.
+  use_motion_library = stage != "velocity" or (
+    saved is not None and bool(saved["clips"])
+  )
+  manifest = (
+    args.manifest or robot_layout(args.robot).manifest if use_motion_library else None
+  )
   actor_saved = world_saved = None
   if saved is not None:
-    if saved.get("kind") != "supermimic_velocity_online":
-      raise ValueError("Expected a velocity training checkpoint")
     if args.iterations < saved["iteration"]:
       argument_parser.error("--iterations cannot be below the saved iteration")
     restored = asdict(OnlineConfig()) | saved["config"]
@@ -264,7 +280,6 @@ def main():
       and args.feet_gait_weight != velocity.feet_gait_weight
     ):
       argument_parser.error("Resume requires the saved feet_gait_weight")
-    stage = saved["stage"]
     freeze_world_model = saved.get("freeze_world_model", False)
     if args.stage is not None and args.stage != stage:
       argument_parser.error("Resume requires the saved training stage")
@@ -317,8 +332,10 @@ def main():
         ("termination_mode", "learned"),
       ):
         values[key] = world_saved["config"].get(key, default)
-    if not values["clips"]:
-      entries = json.loads(args.manifest.read_text())["clips"]
+    if not use_motion_library:
+      values["clips"] = ()
+    elif not values["clips"]:
+      entries = json.loads(manifest.read_text())["clips"]
       values["clips"] = tuple(
         Path(e["file"]).stem
         for e in entries
@@ -350,6 +367,13 @@ def main():
       ):
         if getattr(args, key) is not None:
           settings[key] = getattr(args, key)
+      if stage == "velocity":
+        settings.update(
+          warmup_updates=0,
+          alignment_weight=0.0,
+          reference_probability=0.0,
+          standing_reset_probability=1.0,
+        )
       velocity = VelocityConfig(**settings)
       if velocity.variable_posture_weight > 0 and args.variable_posture_table is None:
         raise ValueError(
@@ -359,7 +383,6 @@ def main():
         raise ValueError("--feet-gait-weight > 0 requires --gait-phase-table")
     except (OSError, ValueError, TypeError) as error:
       argument_parser.error(f"Invalid velocity configuration: {error}")
-    stage = args.stage or "joint"
     freeze_world_model = bool(args.freeze_world_model)
     if (
       freeze_world_model
@@ -409,8 +432,9 @@ def main():
     "stage": stage,
     "freeze_world_model": freeze_world_model,
     "total_iterations": args.iterations,
-    "manifest": str(args.manifest.resolve()),
-    "manifest_sha256": file_sha256(args.manifest),
+    "manifest": str(manifest.resolve()) if manifest is not None else None,
+    "manifest_sha256": file_sha256(manifest) if manifest is not None else None,
+    "reset_noise": use_motion_library,
     "timing_override_on_resume": bool(args.resume and timing_override),
     "tensorboard": args.tensorboard,
     "initialization_collision_transfer": {
@@ -469,7 +493,7 @@ def main():
           robot=args.robot,
           self_collisions=cfg.self_collisions,
           foot_contacts=cfg.foot_contacts,
-          manifest=args.manifest,
+          manifest=manifest,
           motion_storage=cfg.motion_storage,
           motion_fk_cache_frames=cfg.motion_fk_cache_frames,
           clips=cfg.clips,
@@ -477,11 +501,14 @@ def main():
           seed=cfg.seed,
           episode_length_s=cfg.episode_length_s,
           reset_softmax_cap=cfg.reset_softmax_cap,
+          sampling="uniform" if stage == "velocity" else "return",
+          reset_noise=use_motion_library,
         ),
         velocity,
         args.device,
-        motion_envs=cfg.num_envs // 2,
+        motion_envs=0 if stage == "velocity" else cfg.num_envs // 2,
         training=True,
+        use_motion_library=use_motion_library,
         variable_posture=variable_posture,
         gait_phase_table=gait_phase_table,
       )
@@ -535,12 +562,12 @@ def main():
           else:
             trainer.world.load_state_dict(world_saved["world"])
           trainer.world_pretrained = True
-        if args.initial_evaluation_steps:
+        if args.initial_evaluation_steps and stage != "velocity":
           from train_supermimic import evaluate_actor
 
           initial_motion_report = evaluate_actor(
             trainer.actor,
-            args.manifest,
+            manifest,
             cfg,
             args.device,
             args.initial_evaluation_steps,
@@ -554,7 +581,7 @@ def main():
     console.start(
       asdict(cfg) | {"wm_only_iters": 0},
       args.device,
-      len(env.library.names),
+      len(env.library) if env.library is not None else 0,
       args.output,
       trainer.iteration,
       table_note="Table: interval means | Fail%: failure events per transition",
@@ -566,6 +593,7 @@ def main():
     )
     console.message(
       f"Velocity: 10 x {env.foundation_config.observation_dim} observations | shared decoder | stage={stage} | "
+      f"envs: motion={env.motion_count:,}, velocity={len(env.velocity_ids):,} | "
       f"latent warmup={velocity.warmup_updates:,} updates | world model={world_updates}"
     )
     console.message(
@@ -591,11 +619,13 @@ def main():
       save_checkpoint(args.output / "last.pt", full)
       components = {
         "velocity_policy_": trainer.velocity_policy_state_dict(),
-        "motion_policy_": trainer.policy_state_dict()
-        | {"manifest_sha256": run["manifest_sha256"]},
         "world_model_": trainer.world_model_state_dict()
         | {"manifest_sha256": run["manifest_sha256"]},
       }
+      if stage != "velocity":
+        components["motion_policy_"] = trainer.policy_state_dict() | {
+          "manifest_sha256": run["manifest_sha256"]
+        }
       for prefix, payload in components.items():
         save_checkpoint(
           args.output / f"{prefix}iteration_{trainer.iteration:06d}.pt", payload

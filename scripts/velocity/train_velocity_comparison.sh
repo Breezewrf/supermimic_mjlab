@@ -17,6 +17,7 @@ Options:
   --self-collision-weight VALUE               (default: -1.0; 0 disables penalty)
   --actor-checkpoint PATH
   --world-checkpoint PATH
+  --stage joint|velocity                     (default: joint; velocity requires online mode and uses no motion files)
   --iterations N                             (default: 5000)
   --curriculum-steps N                        (default: VelocityConfig)
   --checkpoint-interval N                    (default: 1000)
@@ -36,6 +37,7 @@ collision_weight=-1.0
 actor_checkpoint=
 world_checkpoint=
 dry_run=false
+stage=joint
 iterations=5000
 curriculum_steps=
 checkpoint_interval=1000
@@ -47,7 +49,7 @@ feet_gait_weight=
 positional=()
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --stand-still-reference|--stand-still-weight|--self-collision-weight|--actor-checkpoint|--world-checkpoint|--iterations|--curriculum-steps|--checkpoint-interval|--variable-posture-table|--variable-posture-weight|--variable-posture-min-std|--gait-phase-table|--feet-gait-weight)
+    --stand-still-reference|--stand-still-weight|--self-collision-weight|--actor-checkpoint|--world-checkpoint|--stage|--iterations|--curriculum-steps|--checkpoint-interval|--variable-posture-table|--variable-posture-weight|--variable-posture-min-std|--gait-phase-table|--feet-gait-weight)
       if [[ $# -lt 2 || -z "$2" ]]; then echo "Missing value for $1" >&2; exit 2; fi
       case "$1" in
         --stand-still-reference) reference=$2 ;;
@@ -55,6 +57,7 @@ while [[ $# -gt 0 ]]; do
         --self-collision-weight) collision_weight=$2 ;;
         --actor-checkpoint) actor_checkpoint=$2 ;;
         --world-checkpoint) world_checkpoint=$2 ;;
+        --stage) stage=$2 ;;
         --iterations) iterations=$2 ;;
         --curriculum-steps) curriculum_steps=$2 ;;
         --checkpoint-interval) checkpoint_interval=$2 ;;
@@ -93,6 +96,12 @@ case "$mode" in
   frozen) freeze=--freeze-world-model ;;
   online) freeze=--no-freeze-world-model ;;
   *) echo "Choose frozen or online" >&2; exit 2 ;;
+esac
+case "$stage" in
+  joint) ;;
+  velocity)
+    if [[ "$mode" != online ]]; then echo "--stage velocity requires online mode" >&2; exit 2; fi ;;
+  *) echo "Choose joint or velocity for --stage" >&2; exit 2 ;;
 esac
 
 root=outputs/velocity/g1-29dof
@@ -135,6 +144,15 @@ elif [[ -n "$feet_gait_weight" ]]; then
   exit 2
 fi
 output="${output}_stand-${reference}-w${stand_weight}_collision-${collision_name}-w${collision_weight}"
+num_envs=4096
+policy_batch_size=4096
+wm_batch_size=2048
+if [[ "$stage" == velocity ]]; then
+  output="${output}_velocity_only"
+  policy_batch_size=2048
+  wm_batch_size=1024
+  initial_evaluation_steps=0
+fi
 if [[ -n "$variable_posture_table" ]]; then
   output="${output}_vp-w${variable_posture_weight}"
 fi
@@ -200,10 +218,13 @@ if [[ ${#positional[@]} -lt 4 ]]; then
   output="${output}_iters${iterations}_curriculum${curriculum_steps}"
 fi
 
-scratch=$(mktemp -d /tmp/supermimic-velocity-clips.XXXXXX)
-trap 'rm -rf "$scratch"' EXIT
+motion_args=()
+clip_args=()
+if [[ "$stage" == joint ]]; then
+  scratch=$(mktemp -d /tmp/supermimic-velocity-clips.XXXXXX)
+  trap 'rm -rf "$scratch"' EXIT
 
-.venv/bin/python -B - "$manifest" "$inputs/manifest_reviewed.json" "$dataset" "$scratch/clips.txt" <<'PY'
+  .venv/bin/python -B - "$manifest" "$inputs/manifest_reviewed.json" "$dataset" "$scratch/clips.txt" <<'PY'
 import json
 import re
 import sys
@@ -248,19 +269,24 @@ Path(output).write_text(
 )
 print(f"{dataset}: {len(files)} reference clips", flush=True)
 PY
-mapfile -t clips < "$scratch/clips.txt"
+  mapfile -t clips < "$scratch/clips.txt"
+  motion_args=(--manifest "$manifest" --motion-storage "$storage")
+  clip_args=(--clips "${clips[@]}")
+else
+  echo 'Motion library: disabled | Commands: standing and random | Reset: default standing pose'
+fi
 
 command=(.venv/bin/python scripts/train_velocity.py \
-  --robot g1_29dof --device "$device" --seed 0 --stage joint \
+  --robot g1_29dof --device "$device" --seed 0 --stage "$stage" \
   "$collision" --self-collision-weight "$collision_weight" \
-  "$freeze" --warmup-updates 500 --iterations "$iterations" --curriculum-steps "$curriculum_steps" \
+  "$freeze" --iterations "$iterations" --curriculum-steps "$curriculum_steps" \
   --actor-checkpoint "$actor_checkpoint" \
   --world-checkpoint "$world_checkpoint" \
-  --manifest "$manifest" \
-  --num-envs 4096 --policy-batch-size 4096 --wm-batch-size 2048 \
+  "${motion_args[@]}" \
+  --num-envs "$num_envs" --policy-batch-size "$policy_batch_size" --wm-batch-size "$wm_batch_size" \
   --capacity 1000 --warmup-steps 32 --collect-steps 5 --updates-per-collect 2 \
   --wm-batches 10 --horizon 32 --critic-epochs 5 --critic-minibatches 4 \
-  --learning-rate 0.0002 --stand-still-reference "$reference" --stand-still-weight "$stand_weight" --motion-storage "$storage" \
+  --learning-rate 0.0002 --stand-still-reference "$reference" --stand-still-weight "$stand_weight" \
   --initial-evaluation-steps "$initial_evaluation_steps" \
   --no-compile --checkpoint-interval "$checkpoint_interval" --output "$output" --tensorboard
 )
@@ -292,10 +318,13 @@ printf 'Schedule: iterations=%s curriculum_steps=%s checkpoint_interval=%s\n' "$
 printf 'Output: %s\n' "$output"
 if [[ "$dry_run" == true ]]; then
   printf '%q ' "${command[@]}"
-  printf '\nClips: %s selected from %s (passed through --clips)\n' "${#clips[@]}" "$manifest"
+  printf '\n'
+  if [[ "$stage" == joint ]]; then
+    printf 'Clips: %s selected from %s (passed through --clips)\n' "${#clips[@]}" "$manifest"
+  fi
   if [[ "$mode" == frozen && "$collision_name" == on ]]; then
     echo "Requires --world-checkpoint trained with self-collisions; checked when training starts."
   fi
   exit 0
 fi
-"${command[@]}" --clips "${clips[@]}"
+"${command[@]}" "${clip_args[@]}"

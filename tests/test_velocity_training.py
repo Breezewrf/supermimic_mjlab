@@ -4,6 +4,7 @@ import tempfile
 import unittest
 from dataclasses import replace
 from pathlib import Path
+from unittest.mock import patch
 
 import torch
 
@@ -286,6 +287,79 @@ class VelocityTrainingTests(unittest.TestCase):
           self.assertFalse(instance.world_optimizer.state)
           for key, value in instance.world.state_dict().items():
             torch.testing.assert_close(value, world[key], rtol=0, atol=0)
+
+  def test_velocity_stage_updates_decoder_without_motion_teacher_and_resumes(self):
+    config = replace(self.config, num_envs=3, clips=())
+    velocity = replace(self.velocity, reference_probability=1.0)
+    with (
+      (self.root / "simulator.log").open("a") as sim_log,
+      simulator_output(sim_log, verbose=False),
+    ):
+      env = VelocityEnv(
+        replace(
+          self.env.foundation_config,
+          manifest=self.root / "does-not-exist.json",
+          num_envs=config.num_envs,
+          clips=(),
+          reset_noise=False,
+        ),
+        velocity,
+        device="cpu",
+        training=True,
+        use_motion_library=False,
+      )
+    self.addCleanup(env.close)
+    trainer = VelocityTrainer(env, self.metadata, config, stage="velocity")
+    updated = (trainer.velocity_encoder, trainer.actor.decoder, trainer.world)
+    before = [
+      tuple(p.detach().clone() for p in module.parameters()) for module in updated
+    ]
+    motion_encoder = tuple(
+      p.detach().clone() for p in trainer.actor.encoder.parameters()
+    )
+
+    with patch.object(trainer.actor, "encode_motion", side_effect=AssertionError):
+      trainer.bootstrap()
+      metrics = trainer.train_iteration()
+    self.assertEqual(metrics["stage"], "velocity")
+    self.assertEqual(metrics["velocity/alignment_loss"], 0.0)
+    self.assertEqual(metrics["collected_transitions"], 3 * config.collect_steps)
+    self.assertEqual(trainer.warmup_completed, 0)
+    self.assertEqual(trainer.actor_updates, 0)
+    self.assertEqual(trainer.velocity_critic_updates, 1)
+    self.assertFalse(env.reference_only)
+    replay = trainer.velocity_replay
+    self.assertFalse(replay.data["command_source"][: replay.steps].any())
+    self.assertIsNone(env.library)
+    self.assertIsNone(env.sampler)
+    env.reset()
+    torch.testing.assert_close(
+      env.robot.data.joint_pos, env.robot.data.default_joint_pos, rtol=0, atol=0
+    )
+    torch.testing.assert_close(
+      env.robot.data.joint_vel, torch.zeros_like(env.robot.data.joint_vel), rtol=0, atol=0
+    )
+    self.assertIsNone(trainer.replay)
+    self.assertNotIn("wm_motion_loss", metrics)
+    for module, params in zip(updated, before):
+      self.assertTrue(
+        any(not torch.equal(old, new) for old, new in zip(params, module.parameters()))
+      )
+    for old, new in zip(motion_encoder, trainer.actor.encoder.parameters()):
+      torch.testing.assert_close(old, new, rtol=0, atol=0)
+
+    path = self.root / "velocity-stage.pt"
+    saved = trainer.state_dict()
+    self.assertEqual(saved["clips"], ())
+    self.assertIsNone(saved["sampler"])
+    torch.save(saved, path)
+    resumed = VelocityTrainer(env, self.metadata, config, stage="velocity")
+    resumed.load_state_dict(torch.load(path, weights_only=True))
+    self.assertIsNone(resumed.replay)
+    self.assertTrue(resumed.velocity_optimizer.state)
+    self.assertEqual(resumed.train_iteration()["stage"], "velocity")
+    self.assertEqual(resumed.world_updates, 2)
+    self.assertEqual(resumed.velocity_updates, 2)
 
   def test_inference_environment_does_not_open_manifest(self):
     with (

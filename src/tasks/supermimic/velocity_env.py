@@ -29,6 +29,7 @@ class VelocityEnv(SuperMimicEnv):
     *,
     motion_envs=0,
     training=False,
+    use_motion_library=True,
     variable_posture=None,
     gait_phase_table=None,
   ):
@@ -39,7 +40,10 @@ class VelocityEnv(SuperMimicEnv):
       or config.future_length != 10
     ):
       raise ValueError("Velocity requires ten proprioceptive observations")
-    if not 0 <= motion_envs < config.num_envs or (motion_envs and not training):
+    self.use_motion_library = training and use_motion_library
+    if not 0 <= motion_envs < config.num_envs or (
+      motion_envs and not self.use_motion_library
+    ):
       raise ValueError("Invalid mixed environment allocation")
     self.velocity_config = velocity
     self.motion_count, self.training_tasks = motion_envs, training
@@ -60,7 +64,7 @@ class VelocityEnv(SuperMimicEnv):
         )
 
   def _load_library(self, config, device):
-    return super()._load_library(config, device) if self.training_tasks else None
+    return super()._load_library(config, device) if self.use_motion_library else None
 
   def _initialize_task(self):
     self.motion_ids = torch.arange(self.motion_count, device=self.device)

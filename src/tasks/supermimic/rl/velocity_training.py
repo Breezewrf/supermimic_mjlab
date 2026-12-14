@@ -31,16 +31,22 @@ class VelocityTrainer(OnlineTrainer):
     stage="joint",
     freeze_world_model=False,
   ):
-    if stage not in ("motion", "warmup", "joint"):
+    if stage not in ("motion", "warmup", "joint", "velocity"):
       raise ValueError("Unknown velocity training stage")
-    if env.motion_count != config.num_envs // 2 or config.num_envs % 2:
-      raise ValueError(
-        "Joint collection requires an even environment count split equally"
-      )
-    if config.policy_batch_size < 2 or config.wm_batch_size < 2:
-      raise ValueError("Mixed batches require at least two samples")
-    if config.critic_minibatches > config.policy_batch_size // 2:
-      raise ValueError("Too many critic minibatches for each interface")
+    if stage == "velocity":
+      if env.motion_count or freeze_world_model:
+        raise ValueError(
+          "Velocity stage requires only velocity environments and an online world model"
+        )
+    else:
+      if env.motion_count != config.num_envs // 2 or config.num_envs % 2:
+        raise ValueError(
+          "Mixed collection requires an even environment count split equally"
+        )
+      if config.policy_batch_size < 2 or config.wm_batch_size < 2:
+        raise ValueError("Mixed batches require at least two samples")
+      if config.critic_minibatches > config.policy_batch_size // 2:
+        raise ValueError("Too many critic minibatches for each interface")
     if env.foundation_config.self_collisions != config.self_collisions:
       raise ValueError("Environment and world model self-collision settings differ")
     if env.foundation_config.foot_contacts != config.foot_contacts:
@@ -59,6 +65,12 @@ class VelocityTrainer(OnlineTrainer):
       self.actor.observation_dim,
       phase_dim=phase_dim,
     ).to(self.device)
+    self.velocity_update_modules = self.velocity_encoder
+    if stage == "velocity":
+      self.actor.encoder.requires_grad_(False)
+      self.velocity_update_modules = torch.nn.ModuleList(
+        [self.velocity_encoder, self.actor.decoder]
+      )
     self.velocity_critic = VelocityCritic(
       metadata["default_q"],
       self.velocity_config.command_scale,
@@ -67,15 +79,17 @@ class VelocityTrainer(OnlineTrainer):
       phase_dim=phase_dim,
     ).to(self.device)
     self.velocity_optimizer = torch.optim.Adam(
-      self.velocity_encoder.parameters(),
+      self.velocity_update_modules.parameters(),
       lr=config.learning_rate,
       betas=(0.9, 0.95),
     )
     self.velocity_critic_optimizer = torch.optim.Adam(
       self.velocity_critic.parameters(), lr=config.learning_rate
     )
-    self.replay = ReplayBuffer(
-      env.motion_count, config.capacity, self.device, config.seed + 10
+    self.replay = (
+      ReplayBuffer(env.motion_count, config.capacity, self.device, config.seed + 10)
+      if env.motion_count
+      else None
     )
     self.velocity_replay = ReplayBuffer(
       len(env.velocity_ids),
@@ -97,14 +111,14 @@ class VelocityTrainer(OnlineTrainer):
     self.warmup_completed = 0
     self.velocity_critic_updates = 0
     self.world_pretrained = False
-    self.env.reference_only = self.training_stage != "joint"
+    self.env.reference_only = self.training_stage in ("motion", "warmup")
     self.env.reset()
     self.env.randomize_initial_episode_progress()
 
   @property
   def training_stage(self):
-    if self.stage == "motion":
-      return "motion"
+    if self.stage in ("motion", "velocity"):
+      return self.stage
     if (
       self.stage == "warmup"
       or self.warmup_completed < self.velocity_config.warmup_updates
@@ -117,27 +131,17 @@ class VelocityTrainer(OnlineTrainer):
     started = time.perf_counter()
     episodes = EpisodeSummary()
     command_resamples = 0
-    self.env.reference_only = self.training_stage != "joint"
+    stage = self.training_stage
+    self.env.reference_only = stage in ("motion", "warmup")
     m, v = self.env.motion_ids, self.env.velocity_ids
     for _ in range(steps):
       inputs = self.env.policy_input()
-      goal = self.actor.reference_features(
-        inputs["future_reference"], self.actor.default_q
-      )
-      if self.training_stage != "warmup" and self.actor.input_normalization:
+      if stage != "warmup" and self.actor.input_normalization:
         observations = (
-          inputs["history"][:, -1]
-          if self.training_stage == "joint"
-          else inputs["history"][m, -1]
+          inputs["history"][m, -1] if stage == "motion" else inputs["history"][:, -1]
         )
         self.actor.obs_norm.update(observations)
-        self.actor.goal_norm.update(goal)
       physical = self.env.read_state()
-      self.critic.update_normalization(
-        self.critic.features(
-          physical[m], inputs["future_reference"], self.env.context[m], goal
-        )
-      )
       self.velocity_critic.input_norm.update(
         self.velocity_critic.features(
           physical[v],
@@ -150,10 +154,18 @@ class VelocityTrainer(OnlineTrainer):
       action = torch.empty(
         self.env.num_envs, self.actor.default_q.numel(), device=self.device
       )
-      action[m] = self.actor.forward_features(inputs["history"][m], goal)
+      if self.replay is not None:
+        reference = inputs["future_reference"]
+        goal = self.actor.reference_features(reference, self.actor.default_q)
+        if stage != "warmup" and self.actor.input_normalization:
+          self.actor.goal_norm.update(goal)
+        self.critic.update_normalization(
+          self.critic.features(physical[m], reference, self.env.context[m], goal)
+        )
+        action[m] = self.actor.forward_features(inputs["history"][m], goal)
       # During motion-only adaptation, collect velocity-side dynamics with the
       # motion teacher too. Velocity optimization starts in the next stage/run.
-      if self.training_stage == "motion":
+      if stage == "motion":
         source = self.env.command_state
         reference = self.env.library.get_future(
           source["reference_motion"], source["reference_frame"], 10
@@ -168,7 +180,8 @@ class VelocityTrainer(OnlineTrainer):
         action[v] = self.actor.decode(inputs["history"][v], latent)
       noise = torch.randn(action.shape, device=self.device, generator=self.noise_rng)
       _, _, _, _, extras = self.env.step(action + self.config.action_noise * noise)
-      self.replay.append(extras["motion_transition"])
+      if self.replay is not None:
+        self.replay.append(extras["motion_transition"])
       self.velocity_replay.append(extras["velocity_transition"])
       if self.config.world_model_normalization and not self.freeze_world_model:
         self.world.update_normalization(
@@ -203,15 +216,18 @@ class VelocityTrainer(OnlineTrainer):
     if self.freeze_world_model and not self.world_pretrained:
       raise ValueError("Freezing the world model requires pretrained weights")
     self.collect(self.config.warmup_steps)
-    for replay in (self.replay, self.velocity_replay):
+    replays = [
+      replay for replay in (self.replay, self.velocity_replay) if replay is not None
+    ]
+    for replay in replays:
       if not len(replay.window_indices(8)):
-        raise ValueError("Bootstrap needs eight-step windows for both tasks")
+        raise ValueError(f"Bootstrap needs eight-step windows for {replay.task}")
     if not self.config.world_model_normalization and not self.world_pretrained:
       transitions = {
         key: torch.cat(
           [
             replay.data[key][: min(replay.steps, replay.capacity)].flatten(0, 1)
-            for replay in (self.replay, self.velocity_replay)
+            for replay in replays
           ]
         )
         for key in ("state", "action", "context", "next_state")
@@ -273,19 +289,27 @@ class VelocityTrainer(OnlineTrainer):
       return {}
     cfg = self.config
     totals = {}
+    motion_batch_size = cfg.wm_batch_size // 2 if self.replay is not None else 0
     for _ in range(cfg.wm_batches):
-      motion = self.replay.sample_windows(cfg.wm_batch_size // 2, 8)
-      velocity = self.velocity_replay.sample_windows(
-        cfg.wm_batch_size - cfg.wm_batch_size // 2, 8
-      )
       self.world_optimizer.zero_grad(set_to_none=True)
-      motion_prediction = rollout(
-        self.world,
-        motion,
-        self.env.library,
-        diagnostics=False,
-        dynamics=self.kernels.world_rollout,
+      batches = {}
+      if self.replay is not None:
+        motion = self.replay.sample_windows(motion_batch_size, 8)
+        batches["motion"] = (
+          rollout(
+            self.world,
+            motion,
+            self.env.library,
+            diagnostics=False,
+            dynamics=self.kernels.world_rollout,
+          ),
+          motion,
+        )
+      velocity = self.velocity_replay.sample_windows(
+        cfg.wm_batch_size - motion_batch_size, 8
       )
+      # Velocity failures use analytic height/tilt checks. The motion termination
+      # head is trained only on motion tracking labels.
       velocity_prediction = {
         "next_state": self.kernels.world_rollout(
           velocity["state"][:, 0],
@@ -294,56 +318,35 @@ class VelocityTrainer(OnlineTrainer):
           velocity["mask"],
         )
       }
-      if cfg.self_collisions:
-        for prediction, batch in (
-          (motion_prediction, motion),
-          (velocity_prediction, velocity),
-        ):
+      batches["velocity"] = (velocity_prediction, velocity)
+      losses, collision_losses, foot_losses = [], [], []
+      update_row = {}
+      for task, (prediction, batch) in batches.items():
+        if cfg.self_collisions:
           prediction["collision_logit"] = self.world.collision_logit(
             batch["state"], batch["action"], batch["context"]
           )
-      if cfg.foot_contacts:
-        for prediction, batch in (
-          (motion_prediction, motion),
-          (velocity_prediction, velocity),
-        ):
+        if cfg.foot_contacts:
           prediction["foot_contact_logit"] = self.world.foot_contact_logit(
             batch["state"], batch["action"], batch["context"]
           )
-      motion_loss, motion_parts = world_model_loss(
-        motion_prediction, motion, analytic_losses=False
-      )
-      # A motion termination head must never receive fall-only velocity labels.
-      velocity_loss, velocity_parts = world_model_loss(
-        velocity_prediction, velocity, analytic_losses=False
-      )
-      loss = (
-        motion_loss * len(motion["state"]) + velocity_loss * len(velocity["state"])
-      ) / cfg.wm_batch_size
+        task_loss, parts = world_model_loss(prediction, batch, analytic_losses=False)
+        size = len(batch["state"])
+        update_row[f"wm_{task}_loss"] = float(task_loss.detach())
+        losses.append(task_loss * size)
+        collision_losses.append(parts["collision"].detach() * size)
+        foot_losses.append(parts["foot_contact"].detach() * size)
+      loss = sum(losses) / cfg.wm_batch_size
       norm = checked_step(loss, self.world, self.world_optimizer)
-      update_row = {
-        "wm_loss": float(loss.detach()),
-        "wm_motion_loss": float(motion_loss.detach()),
-        "wm_velocity_loss": float(velocity_loss.detach()),
-        "wm_gradient_norm": norm,
-        "wm_collision": float(
-          (
-            motion_parts["collision"] * len(motion["state"])
-            + velocity_parts["collision"] * len(velocity["state"])
-          ).detach()
-        )
-        / cfg.wm_batch_size,
-      }
+      update_row.update(
+        {
+          "wm_loss": float(loss.detach()),
+          "wm_gradient_norm": norm,
+          "wm_collision": float(sum(collision_losses)) / cfg.wm_batch_size,
+        }
+      )
       if cfg.foot_contacts:
-        update_row["wm_foot_contact"] = (
-          float(
-            (
-              motion_parts["foot_contact"] * len(motion["state"])
-              + velocity_parts["foot_contact"] * len(velocity["state"])
-            ).detach()
-          )
-          / cfg.wm_batch_size
-        )
+        update_row["wm_foot_contact"] = float(sum(foot_losses)) / cfg.wm_batch_size
       for key, value in update_row.items():
         totals[key] = totals.get(key, 0.0) + value / cfg.wm_batches
       self.world_updates += 1
@@ -424,12 +427,16 @@ class VelocityTrainer(OnlineTrainer):
 
   def update_velocity(self):
     cfg = self.config
-    starts = self.velocity_replay.sample_starts(
-      cfg.policy_batch_size - cfg.policy_batch_size // 2, 10
-    )
+    velocity_only = self.stage == "velocity"
+    batch_size = cfg.policy_batch_size
+    frozen = (self.world, self.velocity_critic)
+    if not velocity_only:
+      batch_size -= cfg.policy_batch_size // 2
+      frozen += (self.actor,)
+    starts = self.velocity_replay.sample_starts(batch_size, 10)
     self.velocity_optimizer.zero_grad(set_to_none=True)
     self.velocity_critic_optimizer.zero_grad(set_to_none=True)
-    with frozen_parameters(self.actor, self.world, self.velocity_critic):
+    with frozen_parameters(*frozen):
       if self.training_stage == "warmup":
         selected = starts["command_source"]
         if not selected.any():
@@ -487,13 +494,13 @@ class VelocityTrainer(OnlineTrainer):
         kernels=self.velocity_kernels,
         variable_posture=self.variable_posture,
         gait_phase_table=self.gait_phase_table,
+        align_motion=not velocity_only,
       )
-      loss = (
-        -trace["objective"]
-        + self.velocity_config.alignment_weight * trace["alignment_loss"]
-      )
+      loss = -trace["objective"]
+      if not velocity_only:
+        loss = loss + self.velocity_config.alignment_weight * trace["alignment_loss"]
       norm = checked_step(
-        loss, self.velocity_encoder, self.velocity_optimizer, element_clip=0.1
+        loss, self.velocity_update_modules, self.velocity_optimizer, element_clip=0.1
       )
     metrics = {
       "velocity/" + key: float(trace[key].detach())
@@ -544,7 +551,7 @@ class VelocityTrainer(OnlineTrainer):
     if self.iteration >= self.config.wm_only_iters:
       if stage in ("motion", "joint"):
         metrics.update(self.update_motion())
-      if stage in ("warmup", "joint"):
+      if stage in ("warmup", "joint", "velocity"):
         metrics.update(self.update_velocity())
     self.iteration += 1
     return {
@@ -658,6 +665,7 @@ class VelocityTrainer(OnlineTrainer):
     )
     # Base resume expects one replay row per environment; mixed replay only has
     # the motion half, so restore the common pieces explicitly here.
+    clips = self.env.library.names if self.env.library is not None else ()
     if (
       {
         "robot": "g1_29dof",
@@ -668,7 +676,7 @@ class VelocityTrainer(OnlineTrainer):
         "foot_contacts": False,
         **saved["config"],
       }
-    ) != asdict(self.config) or saved["clips"] != self.env.library.names:
+    ) != asdict(self.config) or saved["clips"] != clips:
       raise ValueError("Training configuration or motion library mismatch")
     validate_robot_metadata(saved["robot_metadata"], self.metadata)
     if saved["simulation"] != self.simulation_parameters:
@@ -688,11 +696,13 @@ class VelocityTrainer(OnlineTrainer):
       "velocity_critic_optimizer",
     ):
       getattr(self, name).load_state_dict(saved[name])
-    self.replay = ReplayBuffer.from_state_dict(saved["replay"], self.device)
+    if self.replay is not None:
+      self.replay = ReplayBuffer.from_state_dict(saved["replay"], self.device)
     self.velocity_replay = ReplayBuffer.from_state_dict(
       saved["velocity_replay"], self.device
     )
-    self.env.sampler.load_state_dict(saved["sampler"])
+    if self.env.sampler is not None:
+      self.env.sampler.load_state_dict(saved["sampler"])
     for name in (
       "iteration",
       "environment_steps",
@@ -707,7 +717,7 @@ class VelocityTrainer(OnlineTrainer):
     ):
       setattr(self, name, saved[name])
     self.env.control_steps = saved["control_steps"]
-    self.env.reference_only = self.training_stage != "joint"
+    self.env.reference_only = self.training_stage in ("motion", "warmup")
     self.env.generator.set_state(saved["env_rng"].cpu())
     self.env.episode_rng.set_state(saved["episode_rng"].cpu())
     self.env.reset()
@@ -716,6 +726,8 @@ class VelocityTrainer(OnlineTrainer):
       (self.env.motion_ids, self.replay),
       (self.env.velocity_ids, self.velocity_replay),
     ):
+      if buffer is None:
+        continue
       count = min(buffer.steps, buffer.capacity)
       self.env.episode_id[ids] = buffer.data["episode_id"][:count].max(0).values + 1
     for key, value in saved["command_state"].items():

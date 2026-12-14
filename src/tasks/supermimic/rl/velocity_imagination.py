@@ -90,6 +90,7 @@ def imagine_velocity(
   kernels=None,
   variable_posture=None,
   gait_phase_table=None,
+  align_motion=True,
 ):
   if horizon < 1:
     raise ValueError("Imagination horizon must be positive")
@@ -112,18 +113,19 @@ def imagine_velocity(
     [],
     [],
   )
-  alignment_targets = torch.zeros(len(state), horizon, 32, device=state.device)
-  alignment_mask = sequence["command_source"][:, :horizon]
-  # Only real reference-source goals are encoded; random commands have no teacher.
-  with torch.no_grad():
-    if alignment_mask.any():
-      reference = commands.library.get_future(
-        sequence["reference_motion"][:, :horizon][alignment_mask],
-        sequence["reference_frame"][:, :horizon][alignment_mask],
-        10,
-      )
-      goal = actor.reference_features(reference, actor.default_q)
-      alignment_targets[alignment_mask] = actor.encode_motion(goal)
+  if align_motion:
+    alignment_targets = torch.zeros(len(state), horizon, 32, device=state.device)
+    alignment_mask = sequence["command_source"][:, :horizon]
+    # Random commands have no teacher.
+    with torch.no_grad():
+      if alignment_mask.any():
+        reference = commands.library.get_future(
+          sequence["reference_motion"][:, :horizon][alignment_mask],
+          sequence["reference_frame"][:, :horizon][alignment_mask],
+          10,
+        )
+        goal = actor.reference_features(reference, actor.default_q)
+        alignment_targets[alignment_mask] = actor.encode_motion(goal)
   for t in range(horizon):
     command = sequence["command"][:, t]
     phase_obs = (
@@ -180,7 +182,8 @@ def imagine_velocity(
     state, previous = next_state, action
     states.append(state)
     actions.append(action)
-    latents.append(latent)
+    if align_motion:
+      latents.append(latent)
     rewards.append(reward)
     continuation.append(1 - failure)
   terminal_phase = (
@@ -196,14 +199,18 @@ def imagine_velocity(
   discount = gamma ** torch.arange(horizon, device=state.device, dtype=state.dtype)
   reward_objective = (discount * before * rewards).sum(1)
   bootstrap_objective = gamma**horizon * alive[:, -1] * terminal
-  mse = (torch.stack(latents, 1) - alignment_targets).square().mean(-1)
-  alignment = (mse * alignment_mask).sum() / alignment_mask.sum().clamp_min(1)
+  alignment = rewards.new_zeros(())
+  alignment_samples = alignment.new_zeros((), dtype=torch.long)
+  if align_motion:
+    mse = (torch.stack(latents, 1) - alignment_targets).square().mean(-1)
+    alignment_samples = alignment_mask.sum()
+    alignment = (mse * alignment_mask).sum() / alignment_samples.clamp_min(1)
   return {
     "objective": (reward_objective + bootstrap_objective).mean(),
     "reward_objective": reward_objective.mean(),
     "bootstrap_objective": bootstrap_objective.mean(),
     "alignment_loss": alignment,
-    "alignment_samples": alignment_mask.sum(),
+    "alignment_samples": alignment_samples,
     "rewards": rewards,
     "continuation": continuation,
     "values": torch.stack(values, 1),
