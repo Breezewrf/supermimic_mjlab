@@ -7,7 +7,7 @@ from dataclasses import asdict
 import torch
 
 from ..config.task_cfg import DEFAULT_RESET_SOFTMAX_CAP
-from ..config.velocity_cfg import VelocityConfig
+from ..config.velocity_cfg import POSTURE_FIELDS, VelocityConfig
 from ..data.episode_statistics import EpisodeSummary
 from ..data.replay_buffer import ReplayBuffer
 from ..mdp.velocity import measured_velocity
@@ -638,6 +638,7 @@ class VelocityTrainer(OnlineTrainer):
       "tracking_angular_xy_weight",
       "self_collision_weight",
       "stand_still_reference",
+      *POSTURE_FIELDS,
       "variable_posture_weight",
       "variable_posture_min_std",
       "variable_posture_upper_min",

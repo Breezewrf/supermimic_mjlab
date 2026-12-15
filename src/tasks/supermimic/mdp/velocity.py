@@ -121,14 +121,20 @@ def velocity_reward(
   }
   if self_collision_cost is not None:
     terms["self_collisions"] = cfg.self_collision_weight * self_collision_cost
-  if variable_posture is not None and cfg.variable_posture_weight > 0:
-    terms["variable_posture"] = cfg.variable_posture_weight * variable_posture.reward(
-      q,
-      command,
-      phase=gait_phase,
-      min_std=cfg.variable_posture_min_std,
-      upper_min=cfg.variable_posture_upper_min,
-    )
+  posture_groups = {}
+  if variable_posture is not None:
+    if cfg.variable_posture_weight is None:
+      posture_groups = variable_posture.grouped_rewards(q, command, cfg, gait_phase)
+      if posture_groups:
+        terms["variable_posture"] = sum(posture_groups.values())
+    elif cfg.variable_posture_weight > 0:
+      terms["variable_posture"] = cfg.variable_posture_weight * variable_posture.reward(
+        q,
+        command,
+        phase=gait_phase,
+        min_std=cfg.variable_posture_min_std,
+        upper_min=cfg.variable_posture_upper_min,
+      )
   if (
     gait_phase_table is not None
     and gait_phase is not None
@@ -144,6 +150,7 @@ def velocity_reward(
     )
   terms = {key: value * STEP_DT for key, value in terms.items()}
   return torch.stack(list(terms.values())).sum(0), terms | {
+    **{key: value * STEP_DT for key, value in posture_groups.items()},
     "linear_velocity_error": error[..., :2].norm(dim=-1),
     "yaw_rate_error": error[..., 2].abs(),
     "action_change": (action - previous_action).square().sum(-1),

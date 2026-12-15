@@ -39,6 +39,36 @@ def _synthetic_table():
 
 
 class VariablePostureTests(unittest.TestCase):
+  def test_grouped_posture_independent_scales_and_gradients(self):
+    names = ["right_wrist_roll_joint", "waist_pitch_joint", "left_knee_joint"]
+    axes = (torch.zeros(1),) * 3
+    mean = torch.zeros(1, 1, 1, 4, 3)
+    std = torch.full_like(mean, 0.01)
+    std[..., 1] = 0.4
+    table = VariablePostureTable(axes, mean, std, names).select_joints(names[::-1])
+    q = torch.tensor([[0.1, 0.4, 10.0]], requires_grad=True)
+    command = torch.zeros(1, 3)
+    phase = torch.tensor([0.125])
+    scores = table.grouped_rewards(q, command, VelocityConfig(), phase)
+    self.assertAlmostEqual(scores["variable_posture_lower"].item(), 0.5 / np.e)
+    self.assertAlmostEqual(scores["variable_posture_waist"].item(), 0.2 / np.e)
+    self.assertEqual(scores["variable_posture_arms"].item(), 0.0)
+    sum(scores.values()).backward()
+    self.assertTrue((q.grad[0, :2] < 0).all())
+    cfg = VelocityConfig(
+      variable_posture_lower_weight=0.0,
+      variable_posture_waist_weight=0.0,
+      variable_posture_arms_min_std=0.2,
+      variable_posture_arms_weight=1.5,
+    )
+    scores = table.grouped_rewards(torch.full_like(q, 0.2), command, cfg, phase)
+    self.assertEqual(set(scores), {"variable_posture_arms"})
+    self.assertAlmostEqual(scores["variable_posture_arms"].item(), 1.5 / np.e)
+    with self.assertRaises(ValueError):
+      VelocityConfig(variable_posture_arms_min_std=0)
+    with self.assertRaises(ValueError):
+      VelocityConfig(variable_posture_lower_weight=-1)
+
   def test_upper_min_overrides_global_floor_after_joint_selection(self):
     names = [
       "waist_pitch_joint",
@@ -257,6 +287,22 @@ class VariablePostureTests(unittest.TestCase):
     m_on["variable_posture"].sum().backward()
     self.assertIsNotNone(state.grad)
     self.assertTrue(state.grad[:, layout.q].abs().sum() > 0)
+
+    names = [f"left_hip_{i}" for i in range(12)]
+    names += [f"waist_{i}" for i in range(3)]
+    names += [f"right_shoulder_{i}" for i in range(14)]
+    grouped = VariablePostureTable(axes, q_mean, q_std, names)
+    reward, metrics = velocity_reward(
+      state, bodies, command, action, prev_action, limits, default_q, VelocityConfig(),
+      variable_posture=grouped,
+    )
+    torch.testing.assert_close(reward - r_off, metrics["variable_posture"])
+    for group, weight in (("lower", 0.5), ("waist", 0.2), ("arms", 0.3)):
+      score = metrics[f"variable_posture_{group}"]
+      self.assertAlmostEqual(score[1].item(), weight * STEP_DT)
+    flat_metrics = {f"velocity/{k}": v[1].item() for k, v in metrics.items()}
+    logged = classified_metrics(flat_metrics)
+    self.assertAlmostEqual(logged["reward/velocity/total_per_step"], reward[1].item())
 
     # Metric schema classifies variable_posture cleanly.
     ep = completed_episode_metrics(

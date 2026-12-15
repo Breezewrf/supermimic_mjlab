@@ -22,9 +22,12 @@ Options:
   --curriculum-steps N                        (default: VelocityConfig)
   --checkpoint-interval N                    (default: 1000)
   --variable-posture-table PATH              (optional; enables variable_posture)
-  --variable-posture-weight VALUE            (default: 1.0 when table is set)
-  --variable-posture-upper-min VALUE         (shoulders, elbows, waist yaw/roll, default: global floor)
-  --variable-posture-min-std VALUE           (default: 0.05 rad)
+  --variable-posture-lower-weight VALUE      (default: 0.5)
+  --variable-posture-lower-min-std VALUE     (default: 0.1)
+  --variable-posture-waist-weight VALUE      (default: 0.2)
+  --variable-posture-waist-min-std VALUE     (default: 0.1)
+  --variable-posture-arms-weight VALUE       (default: 0.3)
+  --variable-posture-arms-min-std VALUE      (default: 0.1)
   --gait-phase-table PATH                    (optional; enables phase obs + feet_gait)
   --feet-gait-weight VALUE                   (default: 0.5 when gait table is set)
   --dry-run                                  Show configuration without training
@@ -43,15 +46,13 @@ iterations=5000
 curriculum_steps=
 checkpoint_interval=1000
 variable_posture_table=
-variable_posture_weight=
-variable_posture_min_std=
-variable_posture_upper_min=
+posture_options=()
 gait_phase_table=
 feet_gait_weight=
 positional=()
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --stand-still-reference|--stand-still-weight|--self-collision-weight|--actor-checkpoint|--world-checkpoint|--stage|--iterations|--curriculum-steps|--checkpoint-interval|--variable-posture-table|--variable-posture-weight|--variable-posture-min-std|--variable-posture-upper-min|--gait-phase-table|--feet-gait-weight)
+    --stand-still-reference|--stand-still-weight|--self-collision-weight|--actor-checkpoint|--world-checkpoint|--stage|--iterations|--curriculum-steps|--checkpoint-interval|--variable-posture-table|--variable-posture-lower-weight|--variable-posture-lower-min-std|--variable-posture-waist-weight|--variable-posture-waist-min-std|--variable-posture-arms-weight|--variable-posture-arms-min-std|--gait-phase-table|--feet-gait-weight)
       if [[ $# -lt 2 || -z "$2" ]]; then echo "Missing value for $1" >&2; exit 2; fi
       case "$1" in
         --stand-still-reference) reference=$2 ;;
@@ -64,9 +65,7 @@ while [[ $# -gt 0 ]]; do
         --curriculum-steps) curriculum_steps=$2 ;;
         --checkpoint-interval) checkpoint_interval=$2 ;;
         --variable-posture-table) variable_posture_table=$2 ;;
-        --variable-posture-weight) variable_posture_weight=$2 ;;
-        --variable-posture-upper-min) variable_posture_upper_min=$2 ;;
-        --variable-posture-min-std) variable_posture_min_std=$2 ;;
+        --variable-posture-*) posture_options+=("$1" "$2") ;;
         --gait-phase-table) gait_phase_table=$2 ;;
         --feet-gait-weight) feet_gait_weight=$2 ;;
       esac
@@ -133,10 +132,7 @@ case "$dataset" in
 esac
 actor_checkpoint=${actor_checkpoint:-$pretrained/policy_best.pt}
 world_checkpoint=${world_checkpoint:-$pretrained/world_model_best.pt}
-if [[ -n "$variable_posture_table" ]]; then
-  variable_posture_weight=${variable_posture_weight:-1.0}
-  variable_posture_min_std=${variable_posture_min_std:-0.05}
-elif [[ -n "$variable_posture_weight" || -n "$variable_posture_min_std" || -n "$variable_posture_upper_min" ]]; then
+if [[ -z "$variable_posture_table" && ${#posture_options[@]} -gt 0 ]]; then
   echo "Variable posture options require --variable-posture-table" >&2
   exit 2
 fi
@@ -157,7 +153,7 @@ if [[ "$stage" == velocity ]]; then
   initial_evaluation_steps=0
 fi
 if [[ -n "$variable_posture_table" ]]; then
-  output="${output}_vp-w${variable_posture_weight}"
+  output="${output}_vp-grouped"
 fi
 if [[ -n "$gait_phase_table" ]]; then
   output="${output}_gait-w${feet_gait_weight}"
@@ -169,7 +165,7 @@ if [[ ! -x .venv/bin/python ]]; then
   exit 1
 fi
 
-curriculum_steps=$(.venv/bin/python -B - "$stand_weight" "$collision_weight" "$mode" "$collision_name" "$world_checkpoint" "$dry_run" "$iterations" "$curriculum_steps" "$checkpoint_interval" "$variable_posture_table" "$variable_posture_weight" "$variable_posture_min_std" "$gait_phase_table" "$feet_gait_weight" "$variable_posture_upper_min" <<'CHECK'
+curriculum_steps=$(.venv/bin/python -B - "$stand_weight" "$collision_weight" "$mode" "$collision_name" "$world_checkpoint" "$dry_run" "$iterations" "$curriculum_steps" "$checkpoint_interval" "$variable_posture_table" "$gait_phase_table" "$feet_gait_weight" "${posture_options[@]}" <<'CHECK'
 import math
 import sys
 from pathlib import Path
@@ -186,22 +182,21 @@ curriculum = sys.argv[8] or str(VelocityConfig().curriculum_steps)
 for label, value, minimum in (("iterations", sys.argv[7], 1), ("curriculum_steps", curriculum, 0), ("checkpoint_interval", sys.argv[9], 1)):
     if not value.isdecimal() or int(value) < minimum:
         raise SystemExit(f"Invalid {label}: {value}")
-vp_table, vp_weight, vp_min_std = sys.argv[10:13]
+vp_table = sys.argv[10]
 if vp_table:
     try:
-        w = float(vp_weight)
-        s = float(vp_min_std)
-        if sys.argv[15]:
-            VelocityConfig(variable_posture_upper_min=float(sys.argv[15]))
+        options = {key[2:].replace("-", "_"): float(value)
+                   for key, value in zip(sys.argv[13::2], sys.argv[14::2])}
+        cfg = VelocityConfig(**options)
     except ValueError as exc:
         raise SystemExit(f"Invalid variable_posture parameters: {exc}")
-    if not math.isfinite(w) or w < 0:
-        raise SystemExit(f"variable_posture weight must be finite and nonnegative: {vp_weight}")
-    if not math.isfinite(s) or s <= 0:
-        raise SystemExit(f"variable_posture min_std must be positive and finite: {vp_min_std}")
+    for group in ("lower", "waist", "arms"):
+        weight = getattr(cfg, f"variable_posture_{group}_weight")
+        floor = getattr(cfg, f"variable_posture_{group}_min_std")
+        print(f"Variable-posture {group}: weight={weight} min_std={floor}", file=sys.stderr)
     if dry != "true" and not Path(vp_table).is_file():
         raise SystemExit(f"Variable posture table not found: {vp_table}")
-gait_table, gait_weight = sys.argv[13:15]
+gait_table, gait_weight = sys.argv[11:13]
 if gait_table:
     try:
         gw = float(gait_weight)
@@ -296,14 +291,7 @@ command=(.venv/bin/python scripts/train_velocity.py \
   --no-compile --checkpoint-interval "$checkpoint_interval" --output "$output" --tensorboard
 )
 if [[ -n "$variable_posture_table" ]]; then
-  command+=(
-    --variable-posture-table "$variable_posture_table"
-    --variable-posture-weight "$variable_posture_weight"
-    --variable-posture-min-std "$variable_posture_min_std"
-  )
-  if [[ -n "$variable_posture_upper_min" ]]; then
-    command+=(--variable-posture-upper-min "$variable_posture_upper_min")
-  fi
+  command+=(--variable-posture-table "$variable_posture_table" "${posture_options[@]}")
 fi
 if [[ -n "$gait_phase_table" ]]; then
   command+=(
@@ -313,7 +301,7 @@ if [[ -n "$gait_phase_table" ]]; then
 fi
 printf 'Stand-still: reference=%s weight=%s | Self-collisions: %s weight=%s | World: %s\n' "$reference" "$stand_weight" "$collision_name" "$collision_weight" "$mode"
 if [[ -n "$variable_posture_table" ]]; then
-  printf 'Variable-posture: ON table=%s weight=%s min_std=%s upper_min=%s\n' "$variable_posture_table" "$variable_posture_weight" "$variable_posture_min_std" "${variable_posture_upper_min:-global}"
+  printf 'Variable-posture: ON table=%s\n' "$variable_posture_table"
 else
   printf 'Variable-posture: OFF\n'
 fi

@@ -15,6 +15,8 @@ from pathlib import Path
 import torch
 from torch import Tensor
 
+from ..config.velocity_cfg import POSTURE_GROUPS, VelocityConfig
+
 SCHEMA_VERSION = 1
 PHASE_SCHEMA_VERSION = 2
 
@@ -106,6 +108,24 @@ class VariablePostureTable:
       device=mean.device,
       dtype=torch.bool,
     )
+    # Rebuild on device transfer and joint selection, including wrist-free G1.
+    groups = {
+      "lower": ("hip", "knee", "ankle"),
+      "waist": ("waist",),
+      "arms": ("shoulder", "elbow", "wrist"),
+    }
+    parts = [
+      name.removeprefix("left_").removeprefix("right_").split("_")[0]
+      for name in names
+    ]
+    self._group_indices = {
+      group: torch.tensor(
+        [i for i, part in enumerate(parts) if part in members],
+        device=mean.device,
+        dtype=torch.long,
+      )
+      for group, members in groups.items()
+    }
     self.phase_bins = phase_bins
     self.observed_mask = mask.contiguous()
     self.metadata = dict(metadata or {})
@@ -256,6 +276,28 @@ class VariablePostureTable:
     )
     normalized_error_sq = ((q - q_mean) / q_std).square().mean(dim=-1)
     return torch.exp(-normalized_error_sq)
+
+  def grouped_rewards(
+    self, q: Tensor, command: Tensor, cfg: VelocityConfig, phase: Tensor | None = None
+  ) -> dict[str, Tensor]:
+    """Weighted per-group scores before time scaling. Interpolate just once."""
+    mean, std = self.query(command, phase=phase, min_std=0.0)
+    delta = q - mean
+    scores = {}
+    for group in POSTURE_GROUPS:
+      weight = getattr(cfg, f"variable_posture_{group}_weight")
+      if weight == 0:
+        continue
+      indices = self._group_indices[group]
+      if not indices.numel():
+        raise ValueError(f"No joints found for posture group {group}")
+      floor = getattr(cfg, f"variable_posture_{group}_min_std")
+      scale = std.index_select(-1, indices).clamp_min(floor)
+      error = delta.index_select(-1, indices) / scale
+      scores[f"variable_posture_{group}"] = weight * torch.exp(
+        -error.square().mean(dim=-1)
+      )
+    return scores
 
   def to_dict(self) -> dict:
     return {

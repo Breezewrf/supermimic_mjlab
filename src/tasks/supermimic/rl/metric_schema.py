@@ -4,6 +4,10 @@ Reward terms are already weighted and dt-scaled in the MDP. Errors retain their
 physical units. Objectives are imagined discounted returns, not real step rewards.
 """
 
+from ..config.velocity_cfg import POSTURE_GROUPS
+
+POSTURE_COMPONENTS = tuple(f"variable_posture_{group}" for group in POSTURE_GROUPS)
+
 MOTION_REWARDS = (
   "body_position",
   "body_orientation",
@@ -24,6 +28,7 @@ VELOCITY_REWARDS = (
   "stand_still",
   "self_collisions",
   "variable_posture",
+  *POSTURE_COMPONENTS,
   "feet_gait",
 )
 MOTION_ERRORS = {
@@ -126,9 +131,12 @@ def classified_metrics(record, *, include_collection=None):
     if all(
       term in values
       for term in terms
-      if term not in ("self_collisions", "variable_posture", "feet_gait")
+      if term not in ("self_collisions", "variable_posture", "feet_gait", *POSTURE_COMPONENTS)
     ):
-      result[f"reward/{task}/total_per_step"] = sum(values.values())
+      # The aggregate variable_posture already includes all group contributions.
+      result[f"reward/{task}/total_per_step"] = sum(
+        value for key, value in values.items() if key not in POSTURE_COMPONENTS
+      )
     for key, label in errors.items():
       source = f"{task}/{key}"
       if source not in record and task == "motion":

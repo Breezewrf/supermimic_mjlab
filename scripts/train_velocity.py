@@ -20,7 +20,7 @@ from src.tasks.supermimic.config.cli import (
 from src.tasks.supermimic.config.morphology import robot_layout
 from src.tasks.supermimic.config.rl_cfg import OnlineConfig
 from src.tasks.supermimic.config.task_cfg import FoundationConfig
-from src.tasks.supermimic.config.velocity_cfg import VelocityConfig
+from src.tasks.supermimic.config.velocity_cfg import POSTURE_FIELDS, VelocityConfig
 from src.tasks.supermimic.data.world_model_data import file_sha256
 from src.tasks.supermimic.mdp.gait_phase import GaitPhaseTable
 from src.tasks.supermimic.mdp.variable_posture import VariablePostureTable
@@ -163,21 +163,14 @@ def parser():
     type=Path,
     help="Extracted MotionBrick (vx, vy, wz) -> (q_mean, q_std) .pt posture table",
   )
-  p.add_argument(
-    "--variable-posture-weight",
-    type=float,
-    help="Nonnegative variable_posture reward weight (default: 1.0 when table is set, else 0.0)",
-  )
-  p.add_argument(
-    "--variable-posture-min-std",
-    type=float,
-    help="Minimum per-joint std floor in rad for variable_posture (default: 0.05)",
-  )
-  p.add_argument(
-    "--variable-posture-upper-min",
-    type=float,
-    help="Override std floor (rad) for shoulders, elbows, waist yaw and roll",
-  )
+  defaults = VelocityConfig()
+  for key in POSTURE_FIELDS:
+    label = "std floor in rad" if key.endswith("_min_std") else "reward weight"
+    p.add_argument(
+      "--" + key.replace("_", "-"),
+      type=float,
+      help=f"Group {label} (default: {getattr(defaults, key)})",
+    )
   p.add_argument(
     "--gait-phase-table",
     type=Path,
@@ -268,21 +261,12 @@ def main():
       argument_parser.error("Resume requires the saved stand-still reference")
     if args.variable_posture_table is not None:
       argument_parser.error("--resume restores the embedded variable posture table")
-    if (
-      args.variable_posture_weight is not None
-      and args.variable_posture_weight != velocity.variable_posture_weight
-    ):
-      argument_parser.error("Resume requires the saved variable_posture_weight")
-    if (
-      args.variable_posture_min_std is not None
-      and args.variable_posture_min_std != velocity.variable_posture_min_std
-    ):
-      argument_parser.error("Resume requires the saved variable_posture_min_std")
-    if (
-      args.variable_posture_upper_min is not None
-      and args.variable_posture_upper_min != velocity.variable_posture_upper_min
-    ):
-      argument_parser.error("Resume requires the saved variable_posture_upper_min")
+    for key in POSTURE_FIELDS:
+      value = getattr(args, key)
+      if value is not None and (
+        velocity.variable_posture_weight is not None or value != getattr(velocity, key)
+      ):
+        argument_parser.error(f"Resume requires the saved posture settings ({key})")
     if args.gait_phase_table is not None:
       argument_parser.error("--resume restores the embedded gait phase table")
     if (
@@ -361,8 +345,15 @@ def main():
       if not isinstance(settings, dict):
         raise TypeError("Expected a JSON object")
       settings.setdefault("stand_still_reference", "motionbrick")
-      if args.variable_posture_table is not None:
-        settings.setdefault("variable_posture_weight", 1.0)
+      # Allow a serialized grouped config to round-trip with legacy defaults.
+      defaults = VelocityConfig()
+      for key in (
+        "variable_posture_weight",
+        "variable_posture_min_std",
+        "variable_posture_upper_min",
+      ):
+        if key in settings and settings.pop(key) != getattr(defaults, key):
+          raise ValueError("Use per-group posture weights and min_std for new runs")
       if args.gait_phase_table is not None:
         settings.setdefault("feet_gait_weight", 0.5)
       for key in (
@@ -371,9 +362,7 @@ def main():
         "stand_still_weight",
         "self_collision_weight",
         "stand_still_reference",
-        "variable_posture_weight",
-        "variable_posture_min_std",
-        "variable_posture_upper_min",
+        *POSTURE_FIELDS,
         "feet_gait_weight",
       ):
         if getattr(args, key) is not None:
@@ -386,17 +375,10 @@ def main():
           standing_reset_probability=1.0,
         )
       velocity = VelocityConfig(**settings)
-      if (
-        velocity.variable_posture_upper_min is not None
-        and args.variable_posture_table is None
+      if args.variable_posture_table is None and any(
+        k in settings for k in POSTURE_FIELDS
       ):
-        raise ValueError(
-          "--variable-posture-upper-min requires --variable-posture-table"
-        )
-      if velocity.variable_posture_weight > 0 and args.variable_posture_table is None:
-        raise ValueError(
-          "--variable-posture-weight > 0 requires --variable-posture-table"
-        )
+        raise ValueError("Posture group options require --variable-posture-table")
       if velocity.feet_gait_weight > 0 and args.gait_phase_table is None:
         raise ValueError("--feet-gait-weight > 0 requires --gait-phase-table")
     except (OSError, ValueError, TypeError) as error:
@@ -484,7 +466,7 @@ def main():
       joint_names=metadata["joint_names"],
       device=args.device,
     )
-  if velocity.variable_posture_weight > 0 and variable_posture is None:
+  if velocity.variable_posture_weight and variable_posture is None:
     raise ValueError("variable_posture_weight > 0 requires a variable posture table")
   gait_phase_table = None
   if saved is not None and "gait_phase_table" in saved:

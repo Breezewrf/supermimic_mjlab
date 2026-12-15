@@ -4,6 +4,14 @@ import math
 from dataclasses import dataclass
 
 
+POSTURE_GROUPS = ("lower", "waist", "arms")
+POSTURE_FIELDS = tuple(
+  f"variable_posture_{group}_{suffix}"
+  for group in POSTURE_GROUPS
+  for suffix in ("weight", "min_std")
+)
+
+
 @dataclass(frozen=True)
 class VelocityConfig:
   command_scale: tuple[float, float, float] = (2.0, 1.32, 3.35)
@@ -38,13 +46,24 @@ class VelocityConfig:
   tracking_angular_xy_weight: float = 0.0
   alignment_weight: float = 0.1
   warmup_updates: int = 500
-  variable_posture_weight: float = 0.0
+  variable_posture_lower_weight: float = 0.5
+  variable_posture_waist_weight: float = 0.2
+  variable_posture_arms_weight: float = 0.3
+  variable_posture_lower_min_std: float = 0.1
+  variable_posture_waist_min_std: float = 0.1
+  variable_posture_arms_min_std: float = 0.1
+  # A numeric global weight identifies a legacy full-body checkpoint.
+  variable_posture_weight: float | None = None
   variable_posture_min_std: float = 0.05
   variable_posture_upper_min: float | None = None
   feet_gait_weight: float = 0.0
   gait_phase_offset: tuple[float, float] = (0.0, 0.5)
 
   def __post_init__(self):
+    for group in POSTURE_GROUPS:
+      floor = getattr(self, f"variable_posture_{group}_min_std")
+      if not math.isfinite(floor) or floor <= 0:
+        raise ValueError(f"variable_posture_{group}_min_std must be positive and finite")
     if self.variable_posture_upper_min is not None and (
       not math.isfinite(self.variable_posture_upper_min)
       or self.variable_posture_upper_min <= 0
@@ -86,7 +105,10 @@ class VelocityConfig:
         self.command_deadband,
         self.tracking_vertical_weight,
         self.tracking_angular_xy_weight,
-        self.variable_posture_weight,
+        self.variable_posture_weight or 0.0,
+        self.variable_posture_lower_weight,
+        self.variable_posture_waist_weight,
+        self.variable_posture_arms_weight,
         self.feet_gait_weight,
       )
     ):
