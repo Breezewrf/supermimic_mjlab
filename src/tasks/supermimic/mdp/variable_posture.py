@@ -96,6 +96,16 @@ class VariablePostureTable:
     self.q_mean = mean.contiguous()
     self.q_std = std.contiguous()
     self.joint_names = names
+    self._upper_mask = torch.tensor(
+      [
+        name in ("waist_yaw_joint", "waist_roll_joint")
+        or name.startswith(("left_shoulder_", "right_shoulder_"))
+        or name in ("left_elbow_joint", "right_elbow_joint")
+        for name in names
+      ],
+      device=mean.device,
+      dtype=torch.bool,
+    )
     self.phase_bins = phase_bins
     self.observed_mask = mask.contiguous()
     self.metadata = dict(metadata or {})
@@ -188,6 +198,7 @@ class VariablePostureTable:
     *,
     phase: Tensor | None = None,
     min_std: float = 0.05,
+    upper_min: float | None = None,
   ) -> tuple[Tensor, Tensor]:
     if command.shape[-1] != 3:
       raise ValueError(f"Expected command shape [..., 3], got {tuple(command.shape)}")
@@ -224,7 +235,12 @@ class VariablePostureTable:
         x0, x1, wx0, wx1, y0, y1, wy0, wy1, z0, z1, wz0, wz1
       )
     q_mean, q_std = interpolated.split(self.num_joints, dim=-1)
-    return q_mean, q_std.clamp_min(min_std)
+    floor = (
+      min_std
+      if upper_min is None
+      else torch.where(self._upper_mask, upper_min, min_std)
+    )
+    return q_mean, q_std.clamp_min(floor)
 
   def reward(
     self,
@@ -233,8 +249,11 @@ class VariablePostureTable:
     *,
     phase: Tensor | None = None,
     min_std: float = 0.05,
+    upper_min: float | None = None,
   ) -> Tensor:
-    q_mean, q_std = self.query(command, phase=phase, min_std=min_std)
+    q_mean, q_std = self.query(
+      command, phase=phase, min_std=min_std, upper_min=upper_min
+    )
     normalized_error_sq = ((q - q_mean) / q_std).square().mean(dim=-1)
     return torch.exp(-normalized_error_sq)
 

@@ -39,6 +39,34 @@ def _synthetic_table():
 
 
 class VariablePostureTests(unittest.TestCase):
+  def test_upper_min_overrides_global_floor_after_joint_selection(self):
+    names = [
+      "waist_pitch_joint",
+      "left_shoulder_pitch_joint",
+      "right_elbow_joint",
+      "waist_roll_joint",
+      "waist_yaw_joint",
+      "right_wrist_roll_joint",
+      "left_knee_joint",
+    ]
+    axes = (torch.arange(2.0),) * 3
+    q = torch.zeros(2, 2, 2, len(names))
+    std = torch.full_like(q, 0.01)
+    std[..., 0] = 0.4
+    std[..., 1] = 0.08
+    table = VariablePostureTable(axes, q, std, names).select_joints(names[::-1])
+    command = torch.zeros(1, 3)
+    _, base = table.query(command, min_std=0.1)
+    torch.testing.assert_close(base, torch.tensor([[0.1] * 6 + [0.4]]))
+    _, upper = table.query(command, min_std=0.1, upper_min=0.05)
+    expected = torch.tensor([[0.1, 0.1, 0.05, 0.05, 0.05, 0.08, 0.4]])
+    torch.testing.assert_close(upper, expected)
+    reward = table.reward(expected, command, min_std=0.1, upper_min=0.05)
+    torch.testing.assert_close(reward, torch.exp(torch.tensor([-1.0])))
+    for value in (0, -1, float("nan"), float("inf")):
+      with self.assertRaises(ValueError):
+        VelocityConfig(variable_posture_upper_min=value)
+
   def test_trilinear_interpolation_exact_and_clamped(self):
     table = _synthetic_table()
     # Interior arbitrary point.

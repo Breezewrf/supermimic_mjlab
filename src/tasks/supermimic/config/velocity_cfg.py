@@ -40,10 +40,16 @@ class VelocityConfig:
   warmup_updates: int = 500
   variable_posture_weight: float = 0.0
   variable_posture_min_std: float = 0.05
+  variable_posture_upper_min: float | None = None
   feet_gait_weight: float = 0.0
   gait_phase_offset: tuple[float, float] = (0.0, 0.5)
 
   def __post_init__(self):
+    if self.variable_posture_upper_min is not None and (
+      not math.isfinite(self.variable_posture_upper_min)
+      or self.variable_posture_upper_min <= 0
+    ):
+      raise ValueError("variable_posture_upper_min must be positive and finite")
     if self.stand_still_reference not in ("motionbrick", "unitree"):
       raise ValueError("stand_still_reference must be motionbrick or unitree")
     if len(self.command_scale) != 3 or any(

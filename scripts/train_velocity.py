@@ -174,6 +174,11 @@ def parser():
     help="Minimum per-joint std floor in rad for variable_posture (default: 0.05)",
   )
   p.add_argument(
+    "--variable-posture-upper-min",
+    type=float,
+    help="Override std floor (rad) for shoulders, elbows, waist yaw and roll",
+  )
+  p.add_argument(
     "--gait-phase-table",
     type=Path,
     help="Extracted MotionBrick (vx, vy, wz) -> (period, stance_ratio) .pt gait table",
@@ -273,6 +278,11 @@ def main():
       and args.variable_posture_min_std != velocity.variable_posture_min_std
     ):
       argument_parser.error("Resume requires the saved variable_posture_min_std")
+    if (
+      args.variable_posture_upper_min is not None
+      and args.variable_posture_upper_min != velocity.variable_posture_upper_min
+    ):
+      argument_parser.error("Resume requires the saved variable_posture_upper_min")
     if args.gait_phase_table is not None:
       argument_parser.error("--resume restores the embedded gait phase table")
     if (
@@ -363,6 +373,7 @@ def main():
         "stand_still_reference",
         "variable_posture_weight",
         "variable_posture_min_std",
+        "variable_posture_upper_min",
         "feet_gait_weight",
       ):
         if getattr(args, key) is not None:
@@ -375,6 +386,13 @@ def main():
           standing_reset_probability=1.0,
         )
       velocity = VelocityConfig(**settings)
+      if (
+        velocity.variable_posture_upper_min is not None
+        and args.variable_posture_table is None
+      ):
+        raise ValueError(
+          "--variable-posture-upper-min requires --variable-posture-table"
+        )
       if velocity.variable_posture_weight > 0 and args.variable_posture_table is None:
         raise ValueError(
           "--variable-posture-weight > 0 requires --variable-posture-table"

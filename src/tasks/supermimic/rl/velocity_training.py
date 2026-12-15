@@ -640,6 +640,7 @@ class VelocityTrainer(OnlineTrainer):
       "stand_still_reference",
       "variable_posture_weight",
       "variable_posture_min_std",
+      "variable_posture_upper_min",
       "feet_gait_weight",
       "gait_phase_offset",
     }

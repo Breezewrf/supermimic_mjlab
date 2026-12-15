@@ -123,7 +123,11 @@ def velocity_reward(
     terms["self_collisions"] = cfg.self_collision_weight * self_collision_cost
   if variable_posture is not None and cfg.variable_posture_weight > 0:
     terms["variable_posture"] = cfg.variable_posture_weight * variable_posture.reward(
-      q, command, phase=gait_phase, min_std=cfg.variable_posture_min_std
+      q,
+      command,
+      phase=gait_phase,
+      min_std=cfg.variable_posture_min_std,
+      upper_min=cfg.variable_posture_upper_min,
     )
   if (
     gait_phase_table is not None
