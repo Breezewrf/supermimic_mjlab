@@ -1,5 +1,6 @@
 """Tests for MotionBrick variable_posture extraction, interpolation, and reward integration."""
 
+import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -8,9 +9,11 @@ import numpy as np
 import torch
 
 from scripts.data.extract_variable_posture import (
+  _accumulate_from_dataset,
   _clip_phase_posture_stats,
   build_posture_table,
   build_posture_table_from_measured,
+  main as extract_posture,
 )
 from src.tasks.supermimic.config.morphology import robot_layout
 from src.tasks.supermimic.config.task_cfg import MOTION_ANCHOR_INDEX, STEP_DT
@@ -39,6 +42,67 @@ def _synthetic_table():
 
 
 class VariablePostureTests(unittest.TestCase):
+  def test_waist_pitch_override_is_local_and_persisted(self):
+    with tempfile.TemporaryDirectory() as tmp:
+      folder = Path(tmp)
+      np.savez(
+        folder / "clip.npz",
+        joint_names=["waist_pitch_joint", "left_knee_joint"],
+        joint_pos=np.array([[0.0, 0.0], [0.2, 0.6]]),
+        event_frame=[], event_kind=[], event_foot=[], fps=50.0,
+      )
+      clip = {"command": [0, 0, 0], "file": "clip.npz"}
+      (folder / "manifest.json").write_text(json.dumps({"clips": {"idle": clip}}))
+      for bins in (0, 16):
+        path = folder / f"table_{bins}.pt"
+        extract_posture([
+          "--dataset", tmp, "--velocity-key", "command", "--phase-bins", str(bins),
+          "--waist-pitch-std", "0.4", "--output", str(path),
+        ])
+        table = VariablePostureTable.load(path)
+        mean, std = table.query(torch.zeros(1, 3), phase=torch.zeros(1) if bins else None)
+        torch.testing.assert_close(mean, torch.tensor([[0.1, 0.3]]))
+        torch.testing.assert_close(std, torch.tensor([[0.4, 0.3]]))
+        summary = json.loads(path.with_suffix(".summary.json").read_text())
+        self.assertEqual(
+          summary["metadata"]["joint_std_overrides_rad"], {"waist_pitch_joint": 0.4}
+        )
+    for invalid in ("0", "-1", "nan", "inf"):
+      with self.assertRaisesRegex(ValueError, "waist-pitch-std"):
+        extract_posture(["--waist-pitch-std", invalid])
+
+  def test_4d_command_extraction_without_measured_velocity(self):
+    with tempfile.TemporaryDirectory() as tmp:
+      folder = Path(tmp)
+      clips = {}
+      for name, command, joint_values in (
+        ("moving", [1.0, 0.0, 0.0], [0.0, 1.0, 2.0, 3.0]),
+        ("standing", [0.0, 1.0, 0.0], [4.0, 4.0, 4.0, 4.0]),
+      ):
+        file = f"{name}.npz"
+        np.savez(
+          folder / file,
+          joint_names=["j0"],
+          joint_pos=np.array(joint_values)[:, None],
+          fps=4.0,
+          event_frame=[0, 4] if name == "moving" else [],
+          event_kind=[1, 1] if name == "moving" else [],
+          event_foot=[0, 0] if name == "moving" else [],
+        )
+        clips[name] = {"file": file, "command": command}
+      (folder / "manifest.json").write_text(json.dumps({"clips": clips}))
+      joints, _, stats, scattered, metadata = _accumulate_from_dataset(
+        folder, velocity_key="command", phase_bins=4
+      )
+      self.assertIsNone(scattered)
+      table = build_posture_table(joints, stats, metadata)
+      self.assertEqual(table.metadata["velocity_key"], "command")
+      self.assertEqual(table.metadata["phase_clips"], 1)
+      self.assertEqual(table.phase_bins, 4)
+      self.assertEqual(table.metadata["filled_cells"], 2)
+      torch.testing.assert_close(table.q_mean[1, 0, 0, :, 0], torch.arange(4.0))
+      torch.testing.assert_close(table.q_mean[0, 1, 0, :, 0], torch.full((4,), 4.0))
+
   def test_trilinear_interpolation_exact_and_clamped(self):
     table = _synthetic_table()
     # Interior arbitrary point.
@@ -224,7 +288,7 @@ class VariablePostureTests(unittest.TestCase):
     )
     self.assertIn("variable_posture", m_on)
     # At command=(0,0,0), q == q_mean == 0, so variable_posture == 1.0 * STEP_DT.
-    self.assertAlmostEqual(float(m_on["variable_posture"][1]), STEP_DT, places=6)
+    self.assertAlmostEqual(m_on["variable_posture"][1].item(), STEP_DT, places=6)
     self.assertTrue(torch.allclose(r_on - r_off, m_on["variable_posture"], atol=1e-6))
     m_on["variable_posture"].sum().backward()
     self.assertIsNotNone(state.grad)

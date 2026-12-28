@@ -1,4 +1,4 @@
-"""Extract a 3D (vx, vy, wz) -> (q_mean, q_std) variable-posture table from MotionBrick."""
+"""Extract MotionBrick posture statistics by velocity and optional gait phase."""
 
 from __future__ import annotations
 
@@ -11,8 +11,7 @@ import numpy as np
 import torch
 from tqdm import tqdm
 
-ROOT = Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from src.tasks.supermimic.mdp.variable_posture import VariablePostureTable
 
@@ -149,12 +148,8 @@ def _accumulate_from_dataset(
     np.unique(np.round(nominal_commands[:, d], 6)) for d in range(3)
   )
   total_frames = 0
-  if velocity_key == "command":
-    if phase_bins > 0:
-      raise ValueError(
-        "4D --phase-bins extraction currently uses --velocity-key measured"
-      )
-    stats: dict[tuple[float, float, float], list] = {}
+  stats: dict[tuple[float, float, float], list] = {}
+  if velocity_key == "command" and phase_bins == 0:
     for name in tqdm(names, desc="Extract variable posture (command)", mininterval=2):
       entry = clips[name]
       cmd = tuple(float(round(x, 6)) for x in entry["command"])
@@ -191,7 +186,7 @@ def _accumulate_from_dataset(
   stds = []
   phase_clips = 0
   desc = (
-    f"Extract 4D variable posture (P={phase_bins})"
+    f"Extract 4D variable posture ({velocity_key}, P={phase_bins})"
     if phase_bins > 0
     else "Extract variable posture (measured)"
   )
@@ -201,7 +196,8 @@ def _accumulate_from_dataset(
       if source["joint_names"].tolist() != joint_names:
         raise ValueError(f"Joint order mismatch in clip: {name}")
       q = np.asarray(source["joint_pos"], dtype=np.float64)
-      mv = np.asarray(source["measured_velocity"], dtype=np.float64)
+      if velocity_key == "measured":
+        mv = np.asarray(source["measured_velocity"], dtype=np.float64)
       if phase_bins > 0:
         fps = float(source["fps"])
         ev_frame = np.asarray(source["event_frame"], dtype=np.int64)
@@ -209,8 +205,6 @@ def _accumulate_from_dataset(
         ev_kind = np.asarray(source["event_kind"], dtype=np.int64)
     if q.ndim != 2 or q.shape[1] != num_joints or not np.isfinite(q).all():
       raise ValueError(f"Invalid joint_pos array in clip: {name}")
-    if mv.ndim != 2 or mv.shape != (len(q), 3) or not np.isfinite(mv).all():
-      raise ValueError(f"Invalid measured_velocity array in clip: {name}")
     if phase_bins > 0:
       mean_q, std_q, had_strides = _clip_phase_posture_stats(
         q,
@@ -226,18 +220,23 @@ def _accumulate_from_dataset(
     else:
       mean_q = q.mean(axis=0)
       std_q = np.sqrt(np.maximum(np.square(q - mean_q).mean(axis=0), 0.0))
-    coords.append(mv.mean(axis=0))
-    means.append(mean_q)
-    stds.append(std_q)
+    if velocity_key == "command":
+      cmd = tuple(float(round(value, 6)) for value in entry["command"])
+      # Combine clips with the same command using their per-phase second moments.
+      bucket = stats.setdefault(cmd, [np.zeros_like(mean_q), np.zeros_like(mean_q), 0])
+      bucket[0] += mean_q
+      bucket[1] += np.square(mean_q) + np.square(std_q)
+      bucket[2] += 1
+    else:
+      if mv.shape != (len(q), 3) or not np.isfinite(mv).all():
+        raise ValueError(f"Invalid measured_velocity array in clip: {name}")
+      coords.append(mv.mean(axis=0))
+      means.append(mean_q)
+      stds.append(std_q)
     total_frames += len(q)
-  scattered = (
-    np.asarray(coords, dtype=np.float64),
-    np.asarray(means, dtype=np.float64),
-    np.asarray(stds, dtype=np.float64),
-  )
   metadata = {
     "source_kind": "motionbrick_dataset",
-    "velocity_key": "measured_velocity",
+    "velocity_key": "command" if velocity_key == "command" else "measured_velocity",
     "source_dir": str(dataset_dir.resolve()),
     "extraction_sha256": manifest.get("config_sha256"),
     "num_clips": len(names),
@@ -251,6 +250,13 @@ def _accumulate_from_dataset(
       min_stride_s=min_stride_s,
       max_stride_s=max_stride_s,
     )
+  if velocity_key == "command":
+    return joint_names, nominal_axes, stats, None, metadata
+  scattered = (
+    np.asarray(coords, dtype=np.float64),
+    np.asarray(means, dtype=np.float64),
+    np.asarray(stds, dtype=np.float64),
+  )
   return joint_names, nominal_axes, None, scattered, metadata
 
 
@@ -308,9 +314,9 @@ def build_posture_table(
   axes = tuple(np.unique(commands[:, axis]) for axis in range(3))
   index_maps = [{float(val): idx for idx, val in enumerate(ax)} for ax in axes]
   grid_shape = tuple(len(ax) for ax in axes)
-  num_joints = len(joint_names)
-  q_mean = np.zeros((*grid_shape, num_joints), dtype=np.float64)
-  q_std = np.zeros((*grid_shape, num_joints), dtype=np.float64)
+  posture_shape = stats[next(iter(stats))][0].shape
+  q_mean = np.zeros((*grid_shape, *posture_shape), dtype=np.float64)
+  q_std = np.zeros_like(q_mean)
   observed = np.zeros(grid_shape, dtype=bool)
   for cmd, (sum_q, sum_q2, count) in stats.items():
     if count < 1:
@@ -343,8 +349,8 @@ def build_posture_table(
       nearest = np.argpartition(dist_sq, k - 1)[:k]
       weights = 1.0 / np.maximum(dist_sq[nearest], 1e-12)
       weights /= weights.sum()
-      q_mean[ix, iy, iz] = (weights[:, None] * obs_mean[nearest]).sum(axis=0)
-      q_std[ix, iy, iz] = (weights[:, None] * obs_std[nearest]).sum(axis=0)
+      q_mean[ix, iy, iz] = np.tensordot(weights, obs_mean[nearest], axes=1)
+      q_std[ix, iy, iz] = np.tensordot(weights, obs_std[nearest], axes=1)
 
   full_metadata = {
     **metadata,
@@ -423,14 +429,18 @@ def parser() -> argparse.ArgumentParser:
   p.add_argument(
     "--output",
     type=Path,
-    default=Path("outputs/variable_posture/motionbrick_posture_table.pt"),
-    help="Destination .pt file for the extracted posture table",
+    help="Destination .pt file (default: outputs/variable_posture/<velocity-key>/posture_3d.pt or posture_4d_p<N>.pt)",
   )
   p.add_argument(
     "--phase-bins",
     type=int,
     default=0,
-    help="If > 0 (e.g. 16), extract a 4D (vx, vy, wz, phase) posture table aligned to left-foot TD",
+    help="With --dataset, extract a 4D (vx, vy, wz, phase) table aligned to left-foot touchdown (e.g. 16)",
+  )
+  p.add_argument(
+    "--waist-pitch-std",
+    type=float,
+    help="Override waist_pitch_joint std in radians for every cell and phase",
   )
   p.add_argument("--min-stride-s", type=float, default=0.3)
   p.add_argument("--max-stride-s", type=float, default=3.0)
@@ -443,8 +453,12 @@ def parser() -> argparse.ArgumentParser:
   return p
 
 
-def main():
-  args = parser().parse_args()
+def main(argv=None):
+  args = parser().parse_args(argv)
+  if args.waist_pitch_std is not None and (
+    not np.isfinite(args.waist_pitch_std) or args.waist_pitch_std <= 0
+  ):
+    raise ValueError("--waist-pitch-std must be positive and finite")
   if args.fill_neighbors < 1:
     raise ValueError("--fill-neighbors must be positive")
   if args.phase_bins < 0 or args.phase_bins == 1:
@@ -483,7 +497,19 @@ def main():
       table = build_posture_table(
         joint_names, stats, metadata, fill_neighbors=args.fill_neighbors
       )
-  out_path = table.save(args.output)
+  stem = f"posture_4d_p{table.phase_bins}" if table.has_phase else "posture_3d"
+  if args.waist_pitch_std is not None:
+    joint = "waist_pitch_joint"
+    if joint not in table.joint_names:
+      raise ValueError(f"--waist-pitch-std requires {joint} in the dataset")
+    # Rebuild the packed lookup tensor together with the serialized statistics.
+    payload = table.to_dict()
+    payload["q_std"][..., table.joint_names.index(joint)] = args.waist_pitch_std
+    payload["metadata"]["joint_std_overrides_rad"] = {joint: args.waist_pitch_std}
+    table = VariablePostureTable.from_dict(payload)
+    stem += f"_waist_pitch_std_{args.waist_pitch_std}"
+  output = args.output or Path("outputs/variable_posture") / args.velocity_key / f"{stem}.pt"
+  out_path = table.save(output)
   summary = {
     "output": str(out_path.resolve()),
     "grid_shape": list(table.grid_shape),

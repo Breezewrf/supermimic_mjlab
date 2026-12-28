@@ -11,8 +11,7 @@ import numpy as np
 import torch
 from tqdm import tqdm
 
-ROOT = Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from scripts.data.extract_variable_posture import _grid_resample_idw
 from src.tasks.supermimic.mdp.gait_phase import GaitPhaseTable
@@ -234,8 +233,7 @@ def parser() -> argparse.ArgumentParser:
   p.add_argument(
     "--output",
     type=Path,
-    default=Path("outputs/variable_posture/motionbrick_gait_phase_table.pt"),
-    help="Destination .pt file for the extracted gait phase table",
+    help="Destination .pt file (default: outputs/variable_posture/<velocity-key>/gait_phase.pt)",
   )
   p.add_argument("--min-stride-s", type=float, default=0.3)
   p.add_argument("--max-stride-s", type=float, default=3.0)
@@ -269,7 +267,8 @@ def main():
     table = build_gait_phase_table(
       all_commands, stats, metadata, fill_neighbors=args.fill_neighbors
     )
-  out_path = table.save(args.output)
+  output = args.output or Path("outputs/variable_posture") / args.velocity_key / "gait_phase.pt"
+  out_path = table.save(output)
   summary = {
     "output": str(out_path.resolve()),
     "grid_shape": list(table.grid_shape),

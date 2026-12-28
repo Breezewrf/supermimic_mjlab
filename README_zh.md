@@ -17,6 +17,7 @@
     - [准备 BONES-SEED 动作](#准备-bones-seed-动作)
     - [训练 BONES-SEED](#训练-bones-seed)
     - [BONES-SEED 权重与评估](#bones-seed-权重与评估)
+  - [速度追踪](#速度追踪)
   - [Play OOD 动作](#play-ood-动作)
   - [Sim2Real](#sim2real)
   - [训练日志与 W\&B](#训练日志与-wb)
@@ -35,8 +36,7 @@ Actor 和 Critic。
 LAFAN 包含 40 段动作，约 2.45 小时。下方 BONES-SEED 权重使用筛选后的
 128,961 段动作，约 261.8 小时。
 
-新增 93 维观测的速度控制接口，支持速度 encoder 预热、motion/velocity 联合训练以及
-不依赖参考动作的独立播放。训练方法与短跑验证结果见[速度控制说明](doc/velocity_controller_zh.md)。
+[速度追踪](#速度追踪)使用三维速度指令控制 G1。已有速度策略权重时可直接回放，无需加载动作库。
 
 LAFAN 训练使用单张 **NVIDIA RTX A6000（48 GB 显存）**，在 4096 环境、FP32
 配置下训练 **15000 轮约需 4 小时**。显存较小的 GPU 可通过减少环境数和 batch size
@@ -379,6 +379,49 @@ python scripts/evaluate_supermimic.py \
 ```
 
 </details>
+
+## 速度追踪
+
+G1 29DoF 每 20 ms 接收一次前进、侧移和偏航指令。联合训练时，两个任务共享动作解码器和世界模型。
+动作追踪更新解码器，速度回报通过解码器反传到速度编码器。部署时只运行下图中的速度路径。
+
+```mermaid
+flowchart LR
+  R["未来参考动作 · 仅训练"] --> M["动作编码器"] --> D["共享解码器"]
+  C["速度指令"] --> P["步态表与相位积分"] --> V["速度编码器"]
+  C --> V
+  H["10 帧本体观测"] --> V
+  H --> D
+  V -->|32 维| D --> A["29 个关节目标"]
+  M -.->|潜变量监督| V
+```
+
+**已有速度 checkpoint** 可直接执行下方回放命令。
+
+**从预训练模型开始** 请先按[数据与权重准备](doc/velocity_controller_zh.md#准备训练输入)
+准备 93 维 motion actor、world model、MotionBrick 动作库、步态表和姿态表。上面的 BONES-SEED 训练示例开启了参考朝向，得到的 99 维 actor 与此接口不兼容。
+
+Command 4D P16 基线按三维指令和步态相位查表，每个周期分 16 格，29 个关节共同计算一次姿态奖励。首次运行可在训练命令末尾加 `--dry-run` 查看参数。新训练需使用尚不存在的输出目录。
+
+```bash
+bash scripts/velocity/train_velocity_comparison.sh motionbrick180 online cuda:0 \
+  outputs/velocity/g1-29dof/gait/motionbrick180_command_vp4d_p16_minstd0.1_gait1.0_wp0.4 \
+  --stand-still-reference unitree --stand-still-weight -1.0 --self-collisions \
+  --iterations 5000 --curriculum-steps 5000 \
+  --variable-posture-table outputs/variable_posture/command/posture_4d_p16_waist_pitch_std_0.4.pt \
+  --variable-posture-weight 1.0 --variable-posture-min-std 0.1 \
+  --gait-phase-table outputs/variable_posture/command/gait_phase.pt --feet-gait-weight 1.0
+```
+
+回放第 5000 轮策略，以 0.2 m/s 前进。
+
+```bash
+.venv/bin/python scripts/play_velocity.py \
+  --checkpoint outputs/velocity/g1-29dof/gait/motionbrick180_command_vp4d_p16_minstd0.1_gait1.0_wp0.4/velocity_policy_iteration_005000.pt \
+  --device cuda:0 --command 0.2 0 0
+```
+
+[算法、奖励、评估与续训](doc/velocity_controller_zh.md)
 
 ## Play OOD 动作
 

@@ -17,6 +17,7 @@ English | [简体中文](README_zh.md)
     - [Prepare BONES-SEED motions](#prepare-bones-seed-motions)
     - [Train on BONES-SEED](#train-on-bones-seed)
     - [BONES-SEED checkpoint and evaluation](#bones-seed-checkpoint-and-evaluation)
+  - [Velocity tracking](#velocity-tracking)
   - [Play OOD motions](#play-ood-motions)
   - [Sim2Real](#sim2real)
   - [Training logs and W\&B](#training-logs-and-wb)
@@ -34,6 +35,8 @@ windows, and the Actor and Critic train through 32-step imagined rollouts.
 Training supports G1-retargeted LAFAN and [BONES-SEED](#bones-seed) at 50 Hz.
 The LAFAN set has 40 clips (about 2.45 hours). The filtered BONES-SEED set used
 for the checkpoint below has 128,961 clips (about 261.8 hours).
+
+For command-driven locomotion, see [Velocity tracking](#velocity-tracking). A velocity policy checkpoint supports standalone playback without a motion library.
 
 The LAFAN run uses a single **NVIDIA RTX A6000 with 48 GB of GPU memory**.
 **15000 iterations take approximately 4 hours** with 4096 environments and FP32
@@ -402,6 +405,53 @@ python scripts/evaluate_supermimic.py \
 ```
 
 </details>
+
+## Velocity tracking
+
+At 50 Hz the G1 29DoF controller accepts forward and lateral velocity (m/s) and yaw rate (rad/s).
+In joint training, both tasks share a decoder and a world model. Motion tracking updates the decoder.
+Velocity gradients pass through it to train the velocity encoder. Playback uses only the velocity path.
+
+```mermaid
+flowchart LR
+  R["Future motion · training only"] --> M["Motion encoder"] --> D["Shared decoder"]
+  C["Velocity command"] --> P["Gait table and phase clock"] --> V["Velocity encoder"]
+  C --> V
+  H["10 proprioceptive frames"] --> V
+  H --> D
+  V -->|32D| D --> A["29 joint targets"]
+  M -.->|Latent target| V
+```
+
+**Have a velocity policy?** Skip to the playback command below. The policy embeds its gait table.
+
+**Training from a motion policy?** Follow the [input preparation guide (中文)](doc/velocity_controller_zh.md#准备训练输入)
+for the 93D actor, world model, MotionBrick clips, gait table and posture table. The BONES-SEED example
+above enables reference orientation and produces an incompatible 99D actor.
+
+The baseline looks up joint targets by command and gait phase (16 bins per stride),
+then scores all 29 joints together. Append `--dry-run` to inspect the
+launcher arguments. Choose a fresh output directory for training.
+
+```bash
+bash scripts/velocity/train_velocity_comparison.sh motionbrick180 online cuda:0 \
+  outputs/velocity/g1-29dof/gait/motionbrick180_command_vp4d_p16_minstd0.1_gait1.0_wp0.4 \
+  --stand-still-reference unitree --stand-still-weight -1.0 --self-collisions \
+  --iterations 5000 --curriculum-steps 5000 \
+  --variable-posture-table outputs/variable_posture/command/posture_4d_p16_waist_pitch_std_0.4.pt \
+  --variable-posture-weight 1.0 --variable-posture-min-std 0.1 \
+  --gait-phase-table outputs/variable_posture/command/gait_phase.pt --feet-gait-weight 1.0
+```
+
+Play the iteration-5000 policy at 0.2 m/s.
+
+```bash
+.venv/bin/python scripts/play_velocity.py \
+  --checkpoint outputs/velocity/g1-29dof/gait/motionbrick180_command_vp4d_p16_minstd0.1_gait1.0_wp0.4/velocity_policy_iteration_005000.pt \
+  --device cuda:0 --command 0.2 0 0
+```
+
+[Algorithm, rewards, evaluation and resume (中文)](doc/velocity_controller_zh.md)
 
 ## Play OOD motions
 
