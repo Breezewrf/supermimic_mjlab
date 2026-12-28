@@ -67,12 +67,14 @@ def main():
           262144 if args.motion_fk_cache_frames is None else args.motion_fk_cache_frames
         ),
         robot=args.robot,
+        self_collisions=saved.get("config", {}).get("self_collisions", False),
         num_envs=1,
         episode_length_s=1e9,
         terminate_on_failure=args.termination,
       ),
       VelocityConfig(**saved["velocity_config"]),
       args.device,
+      gait_phase_table=getattr(actor, "gait_phase_table", None),
     )
     validate_environment(env, saved)
     command = torch.tensor(args.command, device=args.device)
@@ -123,7 +125,8 @@ def main():
         command = command.clamp(limits[:, 0], limits[:, 1])
         env.set_command(command)
         print("command", command.tolist(), flush=True)
-      action = actor(env.history.data, env.command_state["command"])
+      inputs = env.policy_input()
+      action = actor(inputs["history"], inputs["command"], inputs.get("phase"))
       if mouse is not None:
         with viewer.lock():
           mouse.apply(viewer.perturb)

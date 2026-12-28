@@ -46,8 +46,8 @@ class VelocityPlaybackTests(unittest.TestCase):
     handle.lock.side_effect = nullcontext
     handle.is_running.return_value = close_after != 0
 
-    def create(config, velocity, device):
-      env = VelocityEnv(config, velocity, device)
+    def create(config, velocity, device, *, gait_phase_table=None):
+      env = VelocityEnv(config, velocity, device, gait_phase_table=gait_phase_table)
       environments.append(env)
       original = env.step
 
@@ -108,7 +108,10 @@ class VelocityPlaybackTests(unittest.TestCase):
       args.append("--termination")
     if disabled:
       args.append("--no-perturbations")
-    actor = lambda history, command: torch.zeros(len(history), 29)
+
+    def actor(history, command, phase=None):
+      return torch.zeros(len(history), 29)
+
     with (
       patch.object(sys, "argv", args),
       patch.object(

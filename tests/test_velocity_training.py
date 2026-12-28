@@ -4,6 +4,7 @@ import tempfile
 import unittest
 from dataclasses import replace
 from pathlib import Path
+from unittest.mock import patch
 
 import torch
 
@@ -25,7 +26,9 @@ class VelocityTrainingTests(unittest.TestCase):
   @classmethod
   def setUpClass(cls):
     torch.set_num_threads(2)
-    cls.metadata = robot_metadata()
+    cls.metadata = robot_metadata(
+      self_collisions=getattr(cls, "self_collisions", False)
+    )
     cls.folder = tempfile.TemporaryDirectory()
     cls.root = Path(cls.folder.name)
     cls.manifest, cls.clips = make_motions(cls.root / "motions", cls.metadata)
@@ -36,6 +39,7 @@ class VelocityTrainingTests(unittest.TestCase):
 
   def setUp(self):
     self.config = OnlineConfig(
+      self_collisions=getattr(self, "self_collisions", False),
       num_envs=4,
       capacity=64,
       warmup_steps=12,
@@ -66,7 +70,12 @@ class VelocityTrainingTests(unittest.TestCase):
       simulator_output(sim_log, verbose=False),
     ):
       self.env = VelocityEnv(
-        FoundationConfig(manifest=self.manifest, clips=tuple(self.clips), num_envs=4),
+        FoundationConfig(
+          manifest=self.manifest,
+          clips=tuple(self.clips),
+          num_envs=4,
+          self_collisions=self.config.self_collisions,
+        ),
         self.velocity,
         device="cpu",
         motion_envs=2,
@@ -74,8 +83,10 @@ class VelocityTrainingTests(unittest.TestCase):
       )
     self.addCleanup(self.env.close)
 
-  def trainer(self):
-    return VelocityTrainer(self.env, self.metadata, self.config, total_iterations=3)
+  def trainer(self, **kwargs):
+    return VelocityTrainer(
+      self.env, self.metadata, self.config, total_iterations=3, **kwargs
+    )
 
   def test_initial_timeout_phase_preserves_real_episode_age_and_return(self):
     self.trainer()
@@ -196,6 +207,7 @@ class VelocityTrainingTests(unittest.TestCase):
       torch.testing.assert_close(value, actor_before[key], rtol=0, atol=0)
     second = trainer.train_iteration()
     self.assertEqual(second["stage"], "joint")
+    self.assertEqual(trainer.world_updates, 2)
     self.assertEqual(trainer.actor_updates, 1)
     self.assertEqual(trainer.velocity_updates, 2)
     self.assertEqual(trainer.velocity_critic_updates, 1)
@@ -209,6 +221,18 @@ class VelocityTrainingTests(unittest.TestCase):
     path = self.root / "resume.pt"
     torch.save(trainer.state_dict(), path)
     snapshot = torch.load(path, weights_only=True)
+    snapshot.pop("freeze_world_model")
+    if not self.config.self_collisions:
+      # Old snapshots predate both collision settings and the optional head.
+      snapshot["config"].pop("self_collisions")
+      snapshot["velocity_config"].pop("self_collision_weight")
+    for key in (
+      "axis_command_probability",
+      "command_deadband",
+      "tracking_vertical_weight",
+      "tracking_angular_xy_weight",
+    ):
+      snapshot["velocity_config"].pop(key)
     command = {k: v.clone() for k, v in self.env.command_state.items()}
     trainer.train_iteration()
     trainer.load_state_dict(snapshot)
@@ -229,6 +253,113 @@ class VelocityTrainingTests(unittest.TestCase):
     torch.save(trainer.velocity_policy_state_dict(), export)
     actor, _ = load_velocity_actor(export)
     self.assertEqual(actor(torch.zeros(1, 10, 93), torch.zeros(1, 3)).shape, (1, 29))
+
+  def test_frozen_world_through_distillation_joint_and_resume(self):
+    for stage in ("warmup", "joint"):
+      with self.subTest(stage=stage):
+        trainer = self.trainer(stage=stage, freeze_world_model=True)
+        with self.assertRaisesRegex(ValueError, "requires pretrained weights"):
+          trainer.bootstrap()
+        trainer.world_pretrained = True
+        world = {
+          key: value.clone() for key, value in trainer.world.state_dict().items()
+        }
+        trainer.bootstrap()
+        self.assertEqual(trainer.train_iteration()["stage"], "warmup")
+        metrics = trainer.train_iteration()
+        self.assertEqual(metrics["stage"], stage)
+        self.assertGreater(metrics["velocity/actor_gradient_norm"], 0)
+        self.assertEqual(trainer.velocity_updates, 2)
+        self.assertEqual(trainer.actor_updates, int(stage == "joint"))
+        self.assertEqual(trainer.velocity_critic_updates, int(stage == "joint"))
+
+        path = self.root / "frozen.pt"
+        torch.save(trainer.state_dict(), path)
+        saved = torch.load(path, weights_only=True)
+        self.assertTrue(saved["freeze_world_model"])
+        with self.assertRaisesRegex(ValueError, "saved world model freeze setting"):
+          self.trainer(stage=stage).load_state_dict(saved)
+        resumed = self.trainer(stage=stage, freeze_world_model=True)
+        resumed.load_state_dict(saved)
+        self.assertEqual(resumed.train_iteration()["stage"], stage)
+        for instance in (trainer, resumed):
+          self.assertEqual(instance.world_updates, 0)
+          self.assertFalse(instance.world_optimizer.state)
+          for key, value in instance.world.state_dict().items():
+            torch.testing.assert_close(value, world[key], rtol=0, atol=0)
+
+  def test_velocity_stage_updates_decoder_without_motion_teacher_and_resumes(self):
+    config = replace(self.config, num_envs=3, clips=())
+    velocity = replace(self.velocity, reference_probability=1.0)
+    with (
+      (self.root / "simulator.log").open("a") as sim_log,
+      simulator_output(sim_log, verbose=False),
+    ):
+      env = VelocityEnv(
+        replace(
+          self.env.foundation_config,
+          manifest=self.root / "does-not-exist.json",
+          num_envs=config.num_envs,
+          clips=(),
+          reset_noise=False,
+        ),
+        velocity,
+        device="cpu",
+        training=True,
+        use_motion_library=False,
+      )
+    self.addCleanup(env.close)
+    trainer = VelocityTrainer(env, self.metadata, config, stage="velocity")
+    updated = (trainer.velocity_encoder, trainer.actor.decoder, trainer.world)
+    before = [
+      tuple(p.detach().clone() for p in module.parameters()) for module in updated
+    ]
+    motion_encoder = tuple(
+      p.detach().clone() for p in trainer.actor.encoder.parameters()
+    )
+
+    with patch.object(trainer.actor, "encode_motion", side_effect=AssertionError):
+      trainer.bootstrap()
+      metrics = trainer.train_iteration()
+    self.assertEqual(metrics["stage"], "velocity")
+    self.assertEqual(metrics["velocity/alignment_loss"], 0.0)
+    self.assertEqual(metrics["collected_transitions"], 3 * config.collect_steps)
+    self.assertEqual(trainer.warmup_completed, 0)
+    self.assertEqual(trainer.actor_updates, 0)
+    self.assertEqual(trainer.velocity_critic_updates, 1)
+    self.assertFalse(env.reference_only)
+    replay = trainer.velocity_replay
+    self.assertFalse(replay.data["command_source"][: replay.steps].any())
+    self.assertIsNone(env.library)
+    self.assertIsNone(env.sampler)
+    env.reset()
+    torch.testing.assert_close(
+      env.robot.data.joint_pos, env.robot.data.default_joint_pos, rtol=0, atol=0
+    )
+    torch.testing.assert_close(
+      env.robot.data.joint_vel, torch.zeros_like(env.robot.data.joint_vel), rtol=0, atol=0
+    )
+    self.assertIsNone(trainer.replay)
+    self.assertNotIn("wm_motion_loss", metrics)
+    for module, params in zip(updated, before):
+      self.assertTrue(
+        any(not torch.equal(old, new) for old, new in zip(params, module.parameters()))
+      )
+    for old, new in zip(motion_encoder, trainer.actor.encoder.parameters()):
+      torch.testing.assert_close(old, new, rtol=0, atol=0)
+
+    path = self.root / "velocity-stage.pt"
+    saved = trainer.state_dict()
+    self.assertEqual(saved["clips"], ())
+    self.assertIsNone(saved["sampler"])
+    torch.save(saved, path)
+    resumed = VelocityTrainer(env, self.metadata, config, stage="velocity")
+    resumed.load_state_dict(torch.load(path, weights_only=True))
+    self.assertIsNone(resumed.replay)
+    self.assertTrue(resumed.velocity_optimizer.state)
+    self.assertEqual(resumed.train_iteration()["stage"], "velocity")
+    self.assertEqual(resumed.world_updates, 2)
+    self.assertEqual(resumed.velocity_updates, 2)
 
   def test_inference_environment_does_not_open_manifest(self):
     with (

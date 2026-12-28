@@ -46,6 +46,8 @@ class OnlineConfig:
   world_prediction: str = "state_delta"
   world_model_normalization: bool = False
   robot: str = "g1_29dof"
+  self_collisions: bool = False
+  foot_contacts: bool = False
 
   def __post_init__(self):
     if (

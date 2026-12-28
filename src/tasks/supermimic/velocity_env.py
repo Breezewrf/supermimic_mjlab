@@ -5,6 +5,10 @@ import math
 import torch
 from mjlab.envs import ManagerBasedRlEnv
 
+from .config.robot_cfg import (
+  FOOT_CONTACT_FORCE_THRESHOLD,
+  SELF_COLLISION_FORCE_THRESHOLD,
+)
 from .config.task_cfg import FoundationConfig
 from .config.velocity_cfg import VelocityConfig
 from .data.episode_statistics import EpisodeStatistics
@@ -25,6 +29,9 @@ class VelocityEnv(SuperMimicEnv):
     *,
     motion_envs=0,
     training=False,
+    use_motion_library=True,
+    variable_posture=None,
+    gait_phase_table=None,
   ):
     if (
       config.relative_orientation
@@ -33,16 +40,31 @@ class VelocityEnv(SuperMimicEnv):
       or config.future_length != 10
     ):
       raise ValueError("Velocity requires ten proprioceptive observations")
-    if not 0 <= motion_envs < config.num_envs or (motion_envs and not training):
+    self.use_motion_library = training and use_motion_library
+    if not 0 <= motion_envs < config.num_envs or (
+      motion_envs and not self.use_motion_library
+    ):
       raise ValueError("Invalid mixed environment allocation")
     self.velocity_config = velocity
     self.motion_count, self.training_tasks = motion_envs, training
     self.reference_only = False
     self.command_override = None
+    self.variable_posture = (
+      variable_posture.to(device) if variable_posture is not None else None
+    )
+    self.gait_phase_table = (
+      gait_phase_table.to(device) if gait_phase_table is not None else None
+    )
     super().__init__(config, device)
+    if self.variable_posture is not None:
+      self.variable_posture = self.variable_posture.select_joints(self.robot.joint_names)
+      if self.variable_posture.has_phase and self.gait_phase_table is None:
+        raise ValueError(
+          "4D phase-conditioned variable_posture requires a gait_phase_table"
+        )
 
   def _load_library(self, config, device):
-    return super()._load_library(config, device) if self.training_tasks else None
+    return super()._load_library(config, device) if self.use_motion_library else None
 
   def _initialize_task(self):
     self.motion_ids = torch.arange(self.motion_count, device=self.device)
@@ -51,6 +73,7 @@ class VelocityEnv(SuperMimicEnv):
     )
     self.commands = VelocityCommands(self.velocity_config, self.library)
     self.command_state = self.commands.empty(len(self.velocity_ids), self.device)
+    self.gait_phase = torch.zeros(len(self.velocity_ids), device=self.device)
     self.command_rng = torch.Generator(device=self.device).manual_seed(
       self.foundation_config.seed + 101
     )
@@ -97,6 +120,10 @@ class VelocityEnv(SuperMimicEnv):
       "history": self.history.data.clone(),
       "command": self.command_state["command"].clone(),
     }
+    if self.gait_phase_table is not None:
+      result["phase"] = self.gait_phase_table.encode(
+        self.gait_phase, self.command_state["command"], self.velocity_config
+      )
     if self.motion_count:
       result["future_reference"] = self.library.get_future(
         self.motion_id[self.motion_ids],
@@ -170,6 +197,13 @@ class VelocityEnv(SuperMimicEnv):
     )
     if self.command_override is not None:
       self.command_state["command"].copy_(self.command_override)
+    if self.gait_phase_table is not None and len(velocity):
+      if self.training_tasks:
+        self.gait_phase[velocity] = torch.rand(
+          len(velocity), device=self.device, generator=self.command_rng
+        )
+      else:
+        self.gait_phase[velocity] = 0.0
     clean, noisy = self._observations(self.read_state())
     self.clean_observation[ids], self.current_observation[ids] = (
       clean[ids],
@@ -205,11 +239,36 @@ class VelocityEnv(SuperMimicEnv):
     velocity_transition = {
       key: value.clone() for key, value in self.command_state.items()
     }
+    if self.gait_phase_table is not None:
+      velocity_transition["gait_phase"] = self.gait_phase.clone()
     motion_transition = {
       "motion_id": self.motion_id[self.motion_ids].clone(),
       "frame_id": self.frame_id[self.motion_ids].clone(),
     }
     next_state = self._step_physics(action)
+    collision_cost = None
+    if self.foundation_config.self_collisions:
+      forces = self.scene["self_collision"].data.force_history
+      if forces is None or forces.shape[-2] != self.cfg.decimation:
+        raise RuntimeError("Self-collision sensor must record every physics substep")
+      collision_cost = (
+        (forces.norm(dim=-1) > SELF_COLLISION_FORCE_THRESHOLD)
+        .any(dim=1)
+        .sum(dim=-1)
+        .float()
+      )
+      transition["self_collision_cost"] = collision_cost.clone()
+    foot_contact = None
+    if self.foundation_config.foot_contacts:
+      forces = self.scene["feet_ground_contact"].data.force_history
+      if forces is None or forces.shape[-2] != self.cfg.decimation or forces.shape[1] != 2:
+        raise RuntimeError(
+          "Feet ground contact sensor must record left/right forces at every physics substep"
+        )
+      foot_contact = (
+        (forces.norm(dim=-1) > FOOT_CONTACT_FORCE_THRESHOLD).float().mean(dim=-1)
+      )
+      transition["foot_contact"] = foot_contact.clone()
     bodies = self.read_bodies()
     m, v = self.motion_ids, self.velocity_ids
     reward = torch.zeros(self.num_envs, device=self.device)
@@ -244,7 +303,16 @@ class VelocityEnv(SuperMimicEnv):
       self.robot.data.soft_joint_pos_limits[v],
       self.robot.data.default_joint_pos[v],
       self.velocity_config,
+      self_collision_cost=collision_cost[v] if collision_cost is not None else None,
+      variable_posture=self.variable_posture,
+      gait_phase_table=self.gait_phase_table,
+      gait_phase=velocity_transition.get("gait_phase"),
+      foot_contact=foot_contact[v] if foot_contact is not None else None,
     )
+    if self.gait_phase_table is not None:
+      self.gait_phase = self.gait_phase_table.advance(
+        self.gait_phase, velocity_transition["command"], dt=self.step_dt
+      )
     failure = velocity_failure(next_state[v], self.velocity_config)
     physical_failure = failure["height_failure"] | failure["tilt_failure"]
     terminated[v] = physical_failure
