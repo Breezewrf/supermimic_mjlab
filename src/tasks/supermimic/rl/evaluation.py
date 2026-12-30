@@ -137,6 +137,7 @@ def evaluate(
   on_frame: FrameCallback | None = None,
   on_motion: Callable[[dict], None] | None = None,
   before_step: Callable[[object], None] | None = None,
+  recovery=None,
 ) -> dict:
   if env.num_envs < 1:
     raise ValueError("Evaluation requires at least one environment")
@@ -156,6 +157,9 @@ def evaluate(
   rows = []
   for clip, name in enumerate(env.library.names):
     inputs, _ = env.reset(seed=cfg.seed, options={"motion_id": clip, "frame_id": 0})
+    if recovery:
+      recovery.begin(env, clip)
+      inputs = env.policy_input()
     expected = int(env.library.lengths[clip]) - 1
     if expected < 1:
       raise ValueError(f"Motion {name} needs at least two frames")
@@ -167,10 +171,14 @@ def evaluate(
     if on_frame:
       on_frame(env, clip, 0, env.read_state(), reward_sum)
     for step in range(horizon):
+      if recovery:
+        inputs = recovery.update(env, step, inputs)
       action = policy(inputs["history"], inputs["future_reference"])
       if before_step:
         before_step(env)
-      inputs, reward, terminal, cutoff, extras = env.step(action)
+      inputs, reward, terminal, cutoff, extras = (
+        recovery.step(env, step, action) if recovery else env.step(action)
+      )
       if not torch.isfinite(reward).all():
         raise FloatingPointError(f"Nonfinite evaluation reward in {name}")
       reward_sum += float(reward[0])
@@ -194,9 +202,12 @@ def evaluate(
       # step() automatically resets finished environments. Always display the
       # pre-reset successor, including the final falling/completion pose.
       if on_frame:
-        on_frame(env, clip, step + 1, extras["transition"]["next_state"], reward_sum)
+        frame = int(extras["transition"]["frame_id"][0]) + 1 if recovery else step + 1
+        on_frame(env, clip, frame, extras["transition"]["next_state"], reward_sum)
       if terminated or truncated:
         break
+    if recovery:
+      env.library = recovery.base
     completed_steps = step + 1
     limited = completed_steps < expected and not (terminated or truncated)
     if limited:
