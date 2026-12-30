@@ -264,9 +264,16 @@ python scripts/play_supermimic.py \
   --motion-dir src/assets/motions/g1/lafan1_npz
 ```
 
-Omit `--clips` to play all 40 motions. Playback defaults to allowing mouse forces
-and continuing after height/tilt failures; add `--no-perturbations --termination`
-for playback with failure resets. For standard headless evaluation of all motions:
+Omit `--clips` to play all 40 motions. Playback enables mouse forces and automatic
+**fall recovery** by default (use `--no-recovery` to disable, or `--no-perturbations
+--termination` for failure resets; see [FallRecovery.md](doc/FallRecovery.md) /
+[中文](doc/FallRecovery_zh.md)).
+
+<p align="center">
+  <img src="doc/assets/fallAndGetup.gif" alt="Fall recovery demo">
+</p>
+
+For standard headless evaluation of all motions:
 
 ```bash
 python scripts/evaluate_supermimic.py \
@@ -537,6 +544,7 @@ are covered in the [operational guide](doc/training_and_playback_en.md#training-
 
 - [Installation](doc/setup_en.md)
 - [Training variants, checkpoint formats, evaluation, viewer controls and tests](doc/training_and_playback_en.md) ([中文](doc/training_and_playback_zh.md))
+- [Playback fall recovery](doc/FallRecovery.md) ([中文](doc/FallRecovery_zh.md))
 
 Implementation guides (Chinese):
 

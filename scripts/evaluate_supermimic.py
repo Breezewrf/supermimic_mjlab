@@ -140,6 +140,24 @@ def main(*, playback=False):
     type=Path,
     help="Export evaluation as MP4 (requires ffmpeg; headless: MUJOCO_GL=egl)",
   )
+  if playback:
+    parser.add_argument(
+      "--recovery",
+      action=argparse.BooleanOptionalAction,
+      default=None,
+      help="Switch to LAFAN1 get-ups after a fall (default for ordinary checkpoint playback)",
+    )
+    parser.add_argument(
+      "--push",
+      type=float,
+      default=0.0,
+      help="World X force on the pelvis in N for 0.2 s at t=2 s",
+    )
+    parser.add_argument(
+      "--start-prone",
+      action="store_true",
+      help="Initialize face down for a recovery test",
+    )
   args = parser.parse_args()
   resolve_robot_arguments(args, parser, default_manifest=False)
   visual = playback or args.viewer != "none" or args.video is not None
@@ -160,6 +178,21 @@ def main(*, playback=False):
       "Future preview requires --checkpoint; custom --policy callbacks can use --world-model-mode compare"
     )
   termination = args.termination if args.termination is not None else not playback
+  use_recovery = False
+  if playback:
+    use_recovery = (
+      args.recovery
+      if args.recovery is not None
+      else bool(args.checkpoint and not termination and not args.world_model)
+    )
+    if use_recovery and (termination or args.world_model):
+      parser.error(
+        "--recovery needs continuous playback without --termination or --world-model"
+      )
+    if (args.push or args.start_prone) and not use_recovery:
+      parser.error("--push and --start-prone require --recovery")
+    if not math.isfinite(args.push):
+      parser.error("--push must be finite")
   perturbations = (
     args.perturbations
     if args.perturbations is not None
@@ -323,7 +356,14 @@ def main(*, playback=False):
         "Failure termination OFF: height/tilt failures do not reset playback; clips still end normally.",
         flush=True,
       )
+    recovery = None
+    if use_recovery:
+      from src.tasks.supermimic.rl.recovery import PlaybackRecovery
+
+      recovery = PlaybackRecovery(env, args.push, args.start_prone)
     while True:
+      if recovery:
+        recovery.events.clear()
       if live_viewer:
         live_viewer.begin_evaluation()
       if comparison is not None:
@@ -335,6 +375,7 @@ def main(*, playback=False):
           args.max_steps_per_clip,
           on_frame=on_frame if displays or comparison is not None else None,
           on_motion=print_motion,
+          recovery=recovery,
           before_step=live_viewer.before_step if live_viewer else None,
         )
       except EvaluationInterrupted:
@@ -371,6 +412,13 @@ def main(*, playback=False):
           "iteration": world_saved.get("iteration"),
           **comparison.report(),
         }
+      if recovery:
+        report.update(
+          recovery_events=recovery.events,
+          push_newtons=args.push,
+          start_prone=args.start_prone,
+        )
+        report["protocol"] += "; playback with automatic get-up references"
       save_report(report, args.output, args.csv)
       print(evaluation_summary(report), flush=True)
       print(f"Report: {args.output}", flush=True)
