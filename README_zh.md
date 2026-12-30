@@ -32,6 +32,8 @@
 真实仿真转移，世界模型用 8 步自回归窗口学习动力学，再通过 32 步可微想象训练
 Actor 和 Critic。
 
+**简洁有效地实现了Fall Recovery**
+
 训练支持 G1 重定向的 LAFAN 和 [BONES-SEED](#bones-seed)，控制频率为 50 Hz。
 LAFAN 包含 40 段动作，约 2.45 小时。下方 BONES-SEED 权重使用筛选后的
 128,961 段动作，约 261.8 小时。
@@ -252,8 +254,14 @@ python scripts/play_supermimic.py \
   --motion-dir src/assets/motions/g1/lafan1_npz
 ```
 
-不指定 `--clips` 时播放全部 40 段动作。播放默认允许鼠标外力，并在超过高度／倾斜
-阈值后继续执行；加 `--no-perturbations --termination` 可关闭交互外力并恢复失败重置。
+不指定 `--clips` 时播放全部 40 段动作。播放默认允许鼠标外力并开启自动跌倒恢复
+（加 `--no-recovery` 可关闭，或加 `--no-perturbations --termination` 关闭交互外力
+并恢复失败重置；详见[回放跌倒恢复](doc/FallRecovery_zh.md) / [English](doc/FallRecovery.md)）。
+
+<p align="center">
+  <img src="doc/assets/fallAndGetup.gif" alt="Fall recovery demo">
+</p>
+
 全部动作的标准无窗口评估命令：
 
 ```bash
@@ -498,6 +506,7 @@ python scripts/train_supermimic.py \
 
 - [安装说明](doc/setup_zh.md)
 - [训练变体、checkpoint 格式、评估、查看器操作与测试](doc/training_and_playback_zh.md)（[English](doc/training_and_playback_en.md)）
+- [回放跌倒恢复](doc/FallRecovery_zh.md)（[English](doc/FallRecovery.md)）
 - [LAFAN 数据转换](doc/lafan_conversion_zh.md)
 - [动作库、采集环境与 Replay Buffer](doc/supermimic_foundation_zh.md)
 - [独立世界模型训练与验证](doc/supermimic_world_model_zh.md)
